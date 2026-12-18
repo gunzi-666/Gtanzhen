@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 
 	"probe/internal/protocol"
 	"probe/internal/server/alert"
@@ -28,7 +29,10 @@ func main() {
 	addr := flag.String("addr", envOr("PROBE_ADDR", ":8008"), "监听地址")
 	dbPath := flag.String("db", envOr("PROBE_DB", "probe.db"), "SQLite 数据库路径")
 	adminUser := flag.String("user", envOr("PROBE_USER", "admin"), "管理员用户名")
-	adminPass := flag.String("pass", envOr("PROBE_PASS", "admin"), "管理员密码")
+	adminPass := flag.String("pass", os.Getenv("PROBE_PASS"), "初始管理员密码，推荐改用 -pass-file")
+	passFile := flag.String("pass-file", os.Getenv("PROBE_PASS_FILE"), "初始管理员密码文件")
+	proxyList := flag.String("trusted-proxies", os.Getenv("PROBE_TRUSTED_PROXIES"), "可信反向代理 IP 或 CIDR，以逗号分隔")
+	insecure := flag.Bool("allow-insecure-http", os.Getenv("PROBE_ALLOW_INSECURE_HTTP") == "1", "显式允许非本机明文 API，仅用于隔离的测试环境")
 	period := flag.Int("period", 2, "Agent 上报间隔（秒）")
 	showVersion := flag.Bool("version", false, "打印版本号并退出")
 	flag.Parse()
@@ -38,11 +42,23 @@ func main() {
 		return
 	}
 
+	restrictFiles()
 	st, err := store.Open(*dbPath)
 	if err != nil {
 		log.Fatalf("open db: %v", err)
 	}
 	defer st.Close()
+	password, err := bootstrapPassword(st, *adminPass, *passFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+	proxies, err := api.ParseTrustedProxies(*proxyList)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *insecure {
+		log.Print("警告：已显式允许非本机明文 HTTP/WS")
+	}
 
 	agg := store.NewAggregator(st)
 	st.RollupWorker(agg)
@@ -71,6 +87,7 @@ func main() {
 	})
 	h.SetConnectHandler(func(serverID uint64, ip string) {
 		// 每次接入都持久化来源 IP，离线/面板重启后后台仍能看到。
+		engine.ForgetServer(serverID)
 		_ = st.SaveLastIP(serverID, ip)
 	})
 	h.SetHostIPHandler(func(serverID uint64, ipv4, ipv6 string) {
@@ -95,17 +112,19 @@ func main() {
 
 	deps := api.Deps{
 		Hub: h, Store: st, Dispatcher: tm, Cron: cronRunner,
+		TrustedProxies: proxies, AllowInsecureHTTP: *insecure,
 		OnServerDeleted: func(id uint64) {
 			agg.ForgetServer(id)
 			engine.ForgetServer(id)
 		},
 	}
-	a := api.New(deps, *adminUser, *adminPass)
+	a := api.New(deps, *adminUser, password)
 
 	handler := a.Routes(web.Dist())
 
 	log.Printf("probe server %s listening on %s (admin user: %s)", version, *addr, *adminUser)
-	if err := http.ListenAndServe(*addr, handler); err != nil {
+	server := http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second}
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

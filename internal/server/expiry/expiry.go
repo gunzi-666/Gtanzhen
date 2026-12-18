@@ -56,7 +56,7 @@ func check(st *store.Store) {
 		return
 	}
 	if err := alert.SendTelegram(token, chat, "服务器到期提醒", msg); err != nil {
-		log.Printf("expiry notify: send telegram failed: %v", err)
+		log.Print("expiry notify: send telegram failed")
 		return // 发送失败不记日期，30 秒后在同一分钟内还有机会重试
 	}
 	_ = st.SetSetting(keyLast, today)

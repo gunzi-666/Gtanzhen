@@ -9,9 +9,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-var browserUpgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
-}
+var browserUpgrader = websocket.Upgrader{HandshakeTimeout: 10 * time.Second}
 
 // pusher 把精简后的公开状态以固定节流推送给所有浏览器订阅者。
 // 数据构建复用 API.publicServers，与 REST 接口暴露的字段严格一致。
@@ -22,8 +20,9 @@ type pusher struct {
 }
 
 type browserClient struct {
-	ws   *websocket.Conn
-	send chan []byte
+	admin, visitor string
+	ws             *websocket.Conn
+	send           chan []byte
 }
 
 func newPusher(a *API) *pusher {
@@ -50,11 +49,27 @@ func (p *pusher) start() {
 	}()
 }
 
+func (p *pusher) disconnect(match func(*browserClient) bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for c := range p.clients {
+		if match(c) {
+			c.ws.Close()
+		}
+	}
+}
+
 func (p *pusher) broadcast() {
 	p.mu.RLock()
 	n := len(p.clients)
 	p.mu.RUnlock()
 	if n == 0 {
+		return
+	}
+	// 每帧只读一次访问策略，长连接必须遵守会话到期和策略变更。
+	locked, policyErr := p.api.statusPolicy()
+	if policyErr != nil {
+		p.disconnect(func(*browserClient) bool { return true })
 		return
 	}
 	data, err := p.frame()
@@ -63,6 +78,10 @@ func (p *pusher) broadcast() {
 	}
 	p.mu.RLock()
 	for c := range p.clients {
+		if locked && !p.api.sessions.valid(c.admin) && !p.api.statusSessions.valid(c.visitor) {
+			c.ws.Close()
+			continue
+		}
 		select {
 		case c.send <- data:
 		default:
@@ -82,13 +101,20 @@ func (p *pusher) handle(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	c := &browserClient{ws: ws, send: make(chan []byte, 1)}
+	c := &browserClient{ws: ws, send: make(chan []byte, 1), admin: cookieValue(r, sessionCookie), visitor: cookieValue(r, statusCookie)}
 	ws.SetReadLimit(1024)
 	ws.SetReadDeadline(time.Now().Add(75 * time.Second))
 	ws.SetPongHandler(func(string) error {
 		return ws.SetReadDeadline(time.Now().Add(75 * time.Second))
 	})
 
+	// 升级请求期间可能已注销或切换密码，注册和首次授权必须同时完成。
+	p.api.policyMu.RLock()
+	if !p.api.statusUnlocked(r) {
+		p.api.policyMu.RUnlock()
+		ws.Close()
+		return
+	}
 	// 连接建立后立即推一帧。
 	if data, err := p.frame(); err == nil {
 		c.send <- data
@@ -97,6 +123,7 @@ func (p *pusher) handle(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	p.clients[c] = struct{}{}
 	p.mu.Unlock()
+	p.api.policyMu.RUnlock()
 	go p.writeLoop(c)
 	p.readLoop(c)
 }

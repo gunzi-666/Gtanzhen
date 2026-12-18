@@ -9,9 +9,9 @@ import (
 
 // 最新 Release tag 的内存缓存，避免每次列表都打 GitHub API（未认证限流 60 次/小时）。
 var (
-	latestMu      sync.Mutex
-	latestVersion string
-	latestAt      time.Time
+	latestMu                  sync.Mutex
+	latestRepo, latestVersion string
+	latestAt                  time.Time
 )
 
 const latestTTL = 10 * time.Minute
@@ -22,17 +22,21 @@ var latestClient = &http.Client{Timeout: 5 * time.Second}
 // 未配置仓库或查询失败返回空串，调用方按“未知”处理。
 func (a *API) latestAgentVersion() string {
 	repo := a.deps.Store.GetSetting(settingRepo, "")
-	if repo == "" {
+	if !validRepo.MatchString(repo) {
 		return ""
 	}
 	latestMu.Lock()
 	defer latestMu.Unlock()
+	if latestRepo != repo {
+		latestRepo, latestVersion = repo, ""
+	}
 	if latestVersion != "" && time.Since(latestAt) < latestTTL {
 		return latestVersion
 	}
+	latestVersion = ""
 	resp, err := latestClient.Get("https://api.github.com/repos/" + repo + "/releases/latest")
 	if err != nil {
-		return latestVersion // 失败时沿用旧值（可能为空）
+		return latestVersion
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

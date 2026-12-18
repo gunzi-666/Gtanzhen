@@ -180,7 +180,7 @@ func (e *Engine) fire(r store.AlertRule, serverID uint64, state, msg string) {
 	}
 	sender, err := BuildSender(n)
 	if err != nil {
-		log.Printf("[alert] build sender: %v", err)
+		log.Printf("[alert] invalid configuration for channel %d", n.ID)
 		return
 	}
 	title := "[探针告警] " + r.Name
@@ -189,7 +189,7 @@ func (e *Engine) fire(r store.AlertRule, serverID uint64, state, msg string) {
 	}
 	go func() {
 		if err := sender.Send(title, msg); err != nil {
-			log.Printf("[alert] send notify: %v", err)
+			log.Printf("[alert] delivery failed for channel %d", n.ID)
 		}
 	}()
 }

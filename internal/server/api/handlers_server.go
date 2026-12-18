@@ -52,8 +52,8 @@ type publicMetrics struct {
 	Load1        float64 `json:"load1"`
 	Uptime       uint64  `json:"uptime"`
 	ProcessCount uint64  `json:"process_count"`
-	TCPConnCount uint64  `json:"tcp_conn_count"`
-	UDPConnCount uint64  `json:"udp_conn_count"`
+	TCPConnCount *uint64 `json:"tcp_conn_count"`
+	UDPConnCount *uint64 `json:"udp_conn_count"`
 }
 
 // publicServer 是状态页展示用的精简结构（不含 secret / note 等管理字段）。
@@ -101,8 +101,12 @@ func (a *API) publicServers() ([]publicServer, error) {
 				Load1:        m.Load1,
 				Uptime:       m.Uptime,
 				ProcessCount: m.ProcessCount,
-				TCPConnCount: m.TCPConnCount,
-				UDPConnCount: m.UDPConnCount,
+			}
+			if !m.TCPUnavailable {
+				row.Metrics.TCPConnCount = &m.TCPConnCount
+			}
+			if !m.UDPUnavailable {
+				row.Metrics.UDPConnCount = &m.UDPConnCount
 			}
 		}
 		if h := st.Host; h != nil {
@@ -126,7 +130,7 @@ func (a *API) handlePublicServers(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := a.publicServers()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -153,7 +157,7 @@ func (a *API) handleHistory(w http.ResponseWriter, r *http.Request) {
 	from := to - int64(hours)*3600
 	points, err := a.deps.Store.History(id, from, to)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 		return
 	}
 	writeJSON(w, http.StatusOK, points)
@@ -173,14 +177,14 @@ func (a *API) handleServers(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		servers, err := a.deps.Store.ListServers()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 			return
 		}
 		// 附带在线状态、Agent 版本与来源 IP。
 		type row struct {
 			ID            uint64   `json:"id"`
 			Name          string   `json:"name"`
-			Secret        string   `json:"secret"`
+			SecretHint    string   `json:"secret_hint"`
 			Note          string   `json:"note"`
 			SortOrder     int      `json:"sort_order"`
 			Hidden        bool     `json:"hidden"`
@@ -202,7 +206,7 @@ func (a *API) handleServers(w http.ResponseWriter, r *http.Request) {
 			st, _ := a.deps.Hub.StateOf(s.ID)
 			v4, v6 := adminIPs(s, st)
 			out = append(out, row{
-				ID: s.ID, Name: s.Name, Secret: s.Secret, Note: s.Note, SortOrder: s.SortOrder, Hidden: s.Hidden,
+				ID: s.ID, Name: s.Name, SecretHint: "…" + s.Secret[max(0, len(s.Secret)-4):], Note: s.Note, SortOrder: s.SortOrder, Hidden: s.Hidden,
 				Online: st.Online, AgentVersion: st.AgentVersion, IPv4: v4, IPv6: v6,
 				ExpiresAt: s.ExpiresAt, Tags: s.Tags, Group: s.Group, ResetDay: s.ResetDay, CreatedAt: s.CreatedAt,
 				TrafficPeriod: s.TrafficPeriod, TrafficIn: s.TrafficIn, TrafficOut: s.TrafficOut,
@@ -221,9 +225,10 @@ func (a *API) handleServers(w http.ResponseWriter, r *http.Request) {
 		}
 		srv, err := a.deps.Store.CreateServerInGroup(body.Name, body.Note, body.Group)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 			return
 		}
+		srv.Secret = ""
 		writeJSON(w, http.StatusOK, srv)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -282,6 +287,10 @@ func (a *API) handleServerGroup(w http.ResponseWriter, r *http.Request) {
 // 以及 /api/admin/servers/{id}/upgrade 的 POST(Agent 自升级)。
 func (a *API) handleServerItem(w http.ResponseWriter, r *http.Request) {
 	idStr := strings.TrimPrefix(r.URL.Path, "/api/admin/servers/")
+	if id, action, ok := strings.Cut(idStr, "/"); ok && (action == "secret" || action == "rotate-secret" || action == "install-ticket") {
+		a.handleAgentCredential(w, r, id, action)
+		return
+	}
 	if rest, found := strings.CutSuffix(idStr, "/traffic"); found {
 		a.handleTrafficCorrection(w, r, rest)
 		return
@@ -317,16 +326,18 @@ func (a *API) handleServerItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := a.deps.Store.UpdateServer(id, body.Name, body.Note, body.SortOrder, body.Hidden, body.ExpiresAt, body.Tags, body.Group, body.ResetDay); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case http.MethodDelete:
 		if err := a.deps.Store.DeleteServer(id); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 			return
 		}
+		a.enrollment.forget(id)
 		a.deps.Hub.ForgetServer(id)
+		a.reloadCron()
 		if a.deps.OnServerDeleted != nil {
 			a.deps.OnServerDeleted(id)
 		}
@@ -374,10 +385,15 @@ func (a *API) handleAgentUpgrade(w http.ResponseWriter, r *http.Request, id uint
 		return
 	}
 	repo := a.deps.Store.GetSetting(settingRepo, "")
-	if repo == "" {
+	if !validRepo.MatchString(repo) {
 		writeError(w, http.StatusBadRequest, "请先在设置页配置 GitHub 仓库（owner/name）")
 		return
 	}
+	if _, busy := a.upgrades.LoadOrStore(id, true); busy {
+		writeError(w, 409, "该服务器已在升级中")
+		return
+	}
+	defer a.upgrades.Delete(id)
 	st, ok := a.deps.Hub.StateOf(id)
 	if !ok || !st.Online {
 		writeError(w, http.StatusConflict, "服务器不在线，无法升级")

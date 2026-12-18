@@ -48,7 +48,9 @@ func BuildSender(n *store.Notification) (Sender, error) {
 	}
 }
 
-var httpClient = &http.Client{Timeout: 15 * time.Second}
+var httpClient = &http.Client{Timeout: 15 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 // SendTelegram 直接用指定的 Bot 向指定会话发送一条消息（供绑定/验证码等场景复用）。
 func SendTelegram(botToken, chatID, title, body string) error {
@@ -69,10 +71,10 @@ func (c *telegramConfig) Send(title, body string) error {
 	form.Set("text", title+"\n\n"+body)
 	resp, err := httpClient.PostForm(api, form)
 	if err != nil {
-		return err
+		return fmt.Errorf("telegram delivery failed")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		return fmt.Errorf("telegram status %d", resp.StatusCode)
 	}
 	return nil
@@ -206,15 +208,15 @@ func (c *webhookConfig) Send(title, body string) error {
 	}
 	req, err := http.NewRequest(method, c.URL, strings.NewReader(payload))
 	if err != nil {
-		return err
+		return fmt.Errorf("webhook delivery failed")
 	}
 	req.Header.Set("Content-Type", ct)
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("webhook delivery failed")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		return fmt.Errorf("webhook status %d", resp.StatusCode)
 	}
 	return nil

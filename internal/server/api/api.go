@@ -3,6 +3,8 @@ package api
 
 import (
 	"net/http"
+	"net/netip"
+	"sync"
 
 	"probe/internal/server/hub"
 	"probe/internal/server/store"
@@ -13,9 +15,11 @@ type Deps struct {
 	Hub   *hub.Hub
 	Store *store.Store
 
-	Dispatcher      CommandDispatcher
-	Cron            CronReloader
-	OnServerDeleted func(id uint64)
+	Dispatcher        CommandDispatcher
+	Cron              CronReloader
+	OnServerDeleted   func(id uint64)
+	TrustedProxies    []netip.Prefix
+	AllowInsecureHTTP bool
 }
 
 // CommandDispatcher 抽象“向某台服务器下发一次性命令并等待结果”的能力。
@@ -26,12 +30,17 @@ type CommandDispatcher interface {
 
 // API 聚合所有 HTTP 处理器。
 type API struct {
-	deps           Deps
-	sessions       *sessionStore
-	statusSessions *sessionStore // 状态页密码解锁会话
-	pusher         *pusher
-	adminUser      string
-	adminPass      string
+	enrollment              enrollmentStore
+	policyMu                sync.RWMutex
+	codes                   codeStore
+	loginLimit, statusLimit loginLimiter
+	upgrades                sync.Map
+	deps                    Deps
+	sessions                *sessionStore
+	statusSessions          *sessionStore // 状态页密码解锁会话
+	pusher                  *pusher
+	adminUser               string
+	adminPass               string
 }
 
 // New 创建 API。
@@ -54,6 +63,7 @@ func (a *API) Routes(static http.FileSystem) http.Handler {
 
 	// Agent 接入。
 	mux.HandleFunc("/api/agent", a.deps.Hub.HandleWS)
+	mux.HandleFunc("/api/agent/enroll", a.handleEnroll)
 
 	// 浏览器实时推送。
 	mux.HandleFunc("/api/ws", a.pusher.handle)
@@ -67,6 +77,7 @@ func (a *API) Routes(static http.FileSystem) http.Handler {
 	mux.HandleFunc("/api/login", a.handleLogin)
 	mux.HandleFunc("/api/logout", a.handleLogout)
 	mux.HandleFunc("/api/me", a.handleMe)
+	mux.Handle("/api/admin/reauth", a.auth(http.HandlerFunc(a.handleReauth)))
 
 	a.registerServerRoutes(mux)
 	a.registerAlertRoutes(mux)
@@ -81,5 +92,5 @@ func (a *API) Routes(static http.FileSystem) http.Handler {
 	}
 
 	a.pusher.start()
-	return withCORS(mux)
+	return a.protectHTTP(mux)
 }
