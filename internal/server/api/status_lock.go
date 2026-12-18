@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"time"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -15,27 +14,28 @@ const (
 
 const statusCookie = "probe_status"
 
-// statusLimiter 状态页解锁的失败限速（与后台登录限速相互独立）。
-var statusLimiter loginLimiter
-
-// statusLockEnabled 状态页是否开启了密码访问。
-func (a *API) statusLockEnabled() bool {
-	return a.deps.Store.GetSetting(settingStatusPwEnabled, "0") == "1" &&
-		a.deps.Store.GetSetting(settingStatusPwHash, "") != ""
+func cookieValue(r *http.Request, name string) string {
+	if c, err := r.Cookie(name); err == nil {
+		return c.Value
+	}
+	return ""
 }
 
-// statusUnlocked 请求是否有权访问公开数据：未开启密码、持有解锁 cookie、或已登录后台。
+// 只有明确未开启保护才允许匿名访问。读取失败、值异常或密码缺失均拒绝放行。
+func (a *API) statusPolicy() (bool, error) {
+	value, found, err := a.deps.Store.LookupSetting(settingStatusPwEnabled)
+	if err != nil {
+		return true, err
+	}
+	return found && value != "0", nil
+}
+
 func (a *API) statusUnlocked(r *http.Request) bool {
-	if !a.statusLockEnabled() {
-		return true
+	locked, err := a.statusPolicy()
+	if err != nil {
+		return false
 	}
-	if c, err := r.Cookie(statusCookie); err == nil && a.statusSessions.valid(c.Value) {
-		return true
-	}
-	if c, err := r.Cookie(sessionCookie); err == nil && a.sessions.valid(c.Value) {
-		return true
-	}
-	return false
+	return !locked || a.statusSessions.valid(cookieValue(r, statusCookie)) || a.sessions.valid(cookieValue(r, sessionCookie))
 }
 
 // requireStatusAccess 公开接口的守卫；未解锁时写 401 并返回 false。
@@ -53,14 +53,6 @@ func (a *API) handleStatusUnlock(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if !a.statusLockEnabled() {
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return
-	}
-	if statusLimiter.blocked() {
-		writeError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后再试")
-		return
-	}
 	var body struct {
 		Password string `json:"password"`
 	}
@@ -68,21 +60,33 @@ func (a *API) handleStatusUnlock(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad request")
 		return
 	}
-	hash := a.deps.Store.GetSetting(settingStatusPwHash, "")
+	a.policyMu.RLock()
+	defer a.policyMu.RUnlock()
+	locked, err := a.statusPolicy()
+	if err != nil {
+		writeError(w, 503, "状态页配置读取失败")
+		return
+	}
+	if !locked {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	if a.statusLimit.blocked() {
+		writeError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后再试")
+		return
+	}
+	hash, found, err := a.deps.Store.LookupSetting(settingStatusPwHash)
+	if err != nil || !found || hash == "" {
+		writeError(w, 503, "状态页密码尚不可用")
+		return
+	}
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(body.Password)) != nil {
-		statusLimiter.fail()
+		a.statusLimit.fail()
 		writeError(w, http.StatusUnauthorized, "密码错误")
 		return
 	}
-	statusLimiter.reset()
+	a.statusLimit.reset()
 	tok := a.statusSessions.create()
-	http.SetCookie(w, &http.Cookie{
-		Name:     statusCookie,
-		Value:    tok,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int((7 * 24 * time.Hour).Seconds()),
-	})
+	setSessionCookie(w, r, statusCookie, tok)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

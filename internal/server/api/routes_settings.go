@@ -1,7 +1,11 @@
 package api
 
 import (
+	"cmp"
 	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -36,88 +40,136 @@ func (a *API) handlePublicSite(w http.ResponseWriter, r *http.Request) {
 func (a *API) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		current, err := a.deps.Store.AllSettings()
+		if err != nil {
+			writeError(w, 503, "配置读取失败")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"github_repo":             a.deps.Store.GetSetting(settingRepo, ""),
-			"public_ws_url":           a.deps.Store.GetSetting(settingPublicURL, ""),
-			"agent_name":              a.deps.Store.GetSetting(settingAgentName, ""),
-			"expire_notify_enabled":   a.deps.Store.GetSetting(settingExpireEnabled, "0") == "1",
-			"expire_notify_time":      a.deps.Store.GetSetting(settingExpireTime, "09:00"),
-			"status_password_enabled": a.deps.Store.GetSetting(settingStatusPwEnabled, "0") == "1",
-			"status_password_set":     a.deps.Store.GetSetting(settingStatusPwHash, "") != "",
-			"site_name":               a.deps.Store.GetSetting(settingSiteName, ""),
-			"status_background":       a.deps.Store.GetSetting(settingStatusBG, ""),
+			"github_repo":             current[settingRepo],
+			"public_ws_url":           current[settingPublicURL],
+			"agent_name":              current[settingAgentName],
+			"expire_notify_enabled":   current[settingExpireEnabled] == "1" && a.tgBound(),
+			"expire_notify_time":      cmp.Or(current[settingExpireTime], "09:00"),
+			"status_password_enabled": current[settingStatusPwEnabled] == "1",
+			"status_password_set":     current[settingStatusPwHash] != "",
+			"site_name":               current[settingSiteName],
+			"status_background":       current[settingStatusBG],
 		})
 	case http.MethodPut:
+		// 只修改当前设置页显式提交的字段，避免跨标签覆盖草稿。
 		var body struct {
-			GithubRepo            string `json:"github_repo"`
-			PublicWSURL           string `json:"public_ws_url"`
-			AgentName             string `json:"agent_name"`
-			ExpireNotifyEnabled   bool   `json:"expire_notify_enabled"`
-			ExpireNotifyTime      string `json:"expire_notify_time"`
-			StatusPasswordEnabled bool   `json:"status_password_enabled"`
-			StatusPassword        string `json:"status_password"` // 仅在设置/修改时传，空 = 不改
-			SiteName              string `json:"site_name"`
-			StatusBackground      string `json:"status_background"`
+			GithubRepo            *string `json:"github_repo"`
+			PublicWSURL           *string `json:"public_ws_url"`
+			AgentName             *string `json:"agent_name"`
+			ExpireNotifyEnabled   *bool   `json:"expire_notify_enabled"`
+			ExpireNotifyTime      *string `json:"expire_notify_time"`
+			StatusPasswordEnabled *bool   `json:"status_password_enabled"`
+			StatusPassword        string  `json:"status_password"`
+			SiteName              *string `json:"site_name"`
+			StatusBackground      *string `json:"status_background"`
 		}
 		if err := readJSON(r, &body); err != nil {
-			writeError(w, http.StatusBadRequest, "bad request")
+			writeError(w, 400, "bad request")
 			return
 		}
-		if body.ExpireNotifyEnabled && !a.tgBound() {
-			writeError(w, http.StatusPreconditionFailed, "开启到期提醒前请先绑定 Telegram Bot")
+		pairs := make(map[string]string)
+		for key, field := range map[string]*string{
+			settingRepo: body.GithubRepo, settingPublicURL: body.PublicWSURL, settingAgentName: body.AgentName,
+			settingSiteName: body.SiteName, settingStatusBG: body.StatusBackground,
+		} {
+			if field != nil {
+				pairs[key] = strings.TrimSpace(*field)
+			}
+		}
+		if v := pairs[settingRepo]; v != "" && !validRepo.MatchString(v) {
+			writeError(w, 400, "仓库名应为 owner/name")
 			return
 		}
-		if body.ExpireNotifyTime == "" {
-			body.ExpireNotifyTime = "09:00"
-		}
-		if _, err := time.Parse("15:04", body.ExpireNotifyTime); err != nil {
-			writeError(w, http.StatusBadRequest, "提醒时间格式应为 HH:MM")
+		if v := pairs[settingAgentName]; v != "" && !validAgentName.MatchString(v) {
+			writeError(w, 400, "实例名仅支持字母、数字、下划线和短横线")
 			return
 		}
-		// 状态页密码：有新密码则更新哈希；开启时必须已有密码。
+		if v := pairs[settingPublicURL]; v != "" {
+			u, err := url.Parse(v)
+			if err != nil || u.Hostname() == "" || !strings.HasSuffix(u.Path, "/api/agent") || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.Scheme != "wss" && !(u.Scheme == "ws" && (a.deps.AllowInsecureHTTP || isLocalHost(u.Hostname()))) {
+				writeError(w, 400, "请使用以 /api/agent 结尾的 wss:// 地址，不能包含凭据、查询或片段")
+				return
+			}
+		}
+		if body.ExpireNotifyTime != nil {
+			value := *body.ExpireNotifyTime
+			if value == "" {
+				value = "09:00"
+			}
+			if _, err := time.Parse("15:04", value); err != nil {
+				writeError(w, 400, "提醒时间格式应为 HH:MM")
+				return
+			}
+			pairs[settingExpireTime] = value
+		}
 		if body.StatusPassword != "" {
-			if len(body.StatusPassword) < 4 {
-				writeError(w, http.StatusBadRequest, "状态页密码至少 4 位")
+			if len(body.StatusPassword) < 8 || len(body.StatusPassword) > 72 {
+				writeError(w, 400, "状态页密码长度应为 8 至 72 字节")
 				return
 			}
 			hash, err := bcrypt.GenerateFromPassword([]byte(body.StatusPassword), bcrypt.DefaultCost)
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
+				writeError(w, 500, "密码保存失败")
 				return
 			}
-			if err := a.deps.Store.SetSetting(settingStatusPwHash, string(hash)); err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
+			pairs[settingStatusPwHash] = string(hash)
 		}
-		if body.StatusPasswordEnabled && a.deps.Store.GetSetting(settingStatusPwHash, "") == "" {
-			writeError(w, http.StatusBadRequest, "请先设置状态页访问密码再开启")
+		a.policyMu.Lock()
+		defer a.policyMu.Unlock()
+		if body.ExpireNotifyEnabled != nil {
+			if *body.ExpireNotifyEnabled && !a.tgBound() {
+				writeError(w, 412, "开启到期提醒前请先绑定 Telegram Bot")
+				return
+			}
+			pairs[settingExpireEnabled] = settingBool(*body.ExpireNotifyEnabled)
+		}
+		if body.StatusPasswordEnabled != nil {
+			if *body.StatusPasswordEnabled && pairs[settingStatusPwHash] == "" {
+				hash, _, err := a.deps.Store.LookupSetting(settingStatusPwHash)
+				if err != nil {
+					writeError(w, 503, "配置读取失败")
+					return
+				}
+				if hash == "" {
+					writeError(w, 400, "请先设置状态页访问密码")
+					return
+				}
+			}
+			pairs[settingStatusPwEnabled] = settingBool(*body.StatusPasswordEnabled)
+		}
+		oldLocked, err := a.statusPolicy()
+		if err != nil {
+			writeError(w, 503, "配置读取失败")
 			return
 		}
-		boolStr := func(b bool) string {
-			if b {
-				return "1"
-			}
-			return "0"
+		if err := a.deps.Store.SetSettings(pairs); err != nil {
+			writeError(w, 500, "保存失败")
+			return
 		}
-		pairs := map[string]string{
-			settingRepo:            body.GithubRepo,
-			settingPublicURL:       body.PublicWSURL,
-			settingAgentName:       body.AgentName,
-			settingExpireEnabled:   boolStr(body.ExpireNotifyEnabled),
-			settingExpireTime:      body.ExpireNotifyTime,
-			settingStatusPwEnabled: boolStr(body.StatusPasswordEnabled),
-			settingSiteName:        body.SiteName,
-			settingStatusBG:        body.StatusBackground,
-		}
-		for k, v := range pairs {
-			if err := a.deps.Store.SetSetting(k, v); err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
+		if body.StatusPassword != "" || body.StatusPasswordEnabled != nil && *body.StatusPasswordEnabled != oldLocked {
+			a.statusSessions.revokeAll()
+			if a.pusher != nil {
+				a.pusher.disconnect(func(*browserClient) bool { return true })
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		writeJSON(w, 200, map[string]bool{"ok": true})
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+var validRepo = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$`)
+var validAgentName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]{0,62}$`)
+
+func settingBool(value bool) string {
+	if value {
+		return "1"
+	}
+	return "0"
 }

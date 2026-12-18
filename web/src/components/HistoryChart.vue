@@ -2,83 +2,108 @@
 import { onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import * as echarts from 'echarts/core'
 import { LineChart } from 'echarts/charts'
-import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components'
+import { GridComponent, TooltipComponent, LegendComponent, MarkAreaComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
-import { fmtBytes } from '../format'
+import { historyMetrics, axisTime } from '../history'
 
-// 仅按需注册用到的图表与组件，显著减小打包体积。
-echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
+echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, MarkAreaComponent, CanvasRenderer])
 
 const props = defineProps({
-  points: { type: Array, default: () => [] },
-  metric: { type: String, default: 'cpu' }, // cpu | mem | net
+  series: { type: Array, required: true },
+  metric: { type: String, required: true },
+  hours: { type: Number, required: true },
 })
 
 const el = ref(null)
-let chart = null
+let chart, observer
 
 function render() {
   if (!chart) return
-  const pts = props.points || []
-  const times = pts.map((p) => new Date(p.ts * 1000).toLocaleTimeString())
-
-  let series = []
-  let yFmt = (v) => v
-  if (props.metric === 'cpu') {
-    series = [{ name: 'CPU %', type: 'line', smooth: true, showSymbol: false, areaStyle: {}, data: pts.map((p) => p.cpu.toFixed(1)) }]
-  } else if (props.metric === 'mem') {
-    yFmt = fmtBytes
-    series = [{ name: '内存', type: 'line', smooth: true, showSymbol: false, areaStyle: {}, data: pts.map((p) => p.mem_used) }]
-  } else {
-    yFmt = (v) => fmtBytes(v) + '/s'
-    series = [
-      { name: '入站', type: 'line', smooth: true, showSymbol: false, data: pts.map((p) => p.net_in) },
-      { name: '出站', type: 'line', smooth: true, showSymbol: false, data: pts.map((p) => p.net_out) },
-    ]
-  }
-
-  // 轴线/文字颜色跟随当前主题的 CSS 变量。
-  const css = getComputedStyle(document.documentElement)
-  const dim = css.getPropertyValue('--text-dim').trim() || '#9aa3b2'
-  const line = css.getPropertyValue('--border').trim() || '#2a2f3a'
+  const css = getComputedStyle(el.value)
+  const dim = css.getPropertyValue('--text-dim').trim()
+  const line = css.getPropertyValue('--border').trim()
+  const isLight = document.documentElement.classList.contains('light')
+  const format = historyMetrics[props.metric].format
+  const data = props.series[0].data
+  const first = data[0][0]
+  const last = data.at(-1)[0]
+  const needsDate = props.hours >= 24 || new Date(first).toDateString() !== new Date(last).toDateString()
+  const fields = historyMetrics[props.metric].fields
+  const colors = isLight ? ['#2864d9', '#078359'] : ['#629bff', '#41d6a0']
+  const legend = fields.length > 1
+  const narrow = chart.getWidth() < 500
+  // 单个时间点也要给时间轴一个有效范围。
+  const margin = first === last ? (props.hours > 24 ? 3600000 : 60000) : 0
 
   chart.setOption({
-    backgroundColor: 'transparent',
-    tooltip: { trigger: 'axis', valueFormatter: yFmt },
-    legend: { show: props.metric === 'net', textStyle: { color: dim } },
-    // containLabel：网速等长标签（如 356.8 MB/s）按实际宽度自动留边，不被裁切。
-    grid: { left: 8, right: 20, top: 30, bottom: 10, containLabel: true },
-    xAxis: { type: 'category', data: times, axisLine: { lineStyle: { color: line } }, axisLabel: { color: dim } },
-    yAxis: { type: 'value', axisLabel: { color: dim, formatter: yFmt }, splitLine: { lineStyle: { color: line } } },
-    series,
-    color: ['#4f8cff', '#35c46a'],
-  }, true)
+    animation: false,
+    // 只有 UDP 有数据时也保留绿色。
+    color: props.series.map(s => colors[fields.findIndex(([, name]) => name === s.name)]),
+    tooltip: {
+      trigger: 'axis',
+      confine: true,
+      backgroundColor: css.getPropertyValue('--bg-soft').trim(),
+      borderColor: line,
+      textStyle: { color: css.getPropertyValue('--text').trim(), fontSize: 12 },
+      formatter(rows) {
+        if (!rows.length) return ''
+        return [axisTime(rows[0].value[0], true),
+          ...rows.map(row => `${row.marker} ${row.seriesName}　${format(row.value[1])}`)].join('<br>')
+      },
+    },
+    legend: { show: legend, top: 0, itemWidth: 16, itemHeight: 8, textStyle: { color: dim } },
+    grid: { left: 4, right: narrow ? 12 : 22, top: legend ? 43 : 18, bottom: 6, containLabel: true },
+    xAxis: {
+      type: 'time', min: first - margin, max: last + margin,
+      minInterval: props.hours > 24 ? 3600000 : 60000,
+      splitNumber: Math.min(9, Math.max(2, Math.floor(chart.getWidth() / (needsDate ? 142 : 108)))),
+      axisLine: { lineStyle: { color: line } },
+      axisTick: { show: false },
+      axisLabel: { color: dim, fontSize: 11, hideOverlap: true, formatter: ms => axisTime(ms, needsDate) },
+    },
+    yAxis: {
+      type: 'value', min: 0, splitNumber: 4,
+      minInterval: props.metric === 'cpu' ? 0.1 : 1,
+      axisLabel: { color: dim, fontSize: 11, formatter: props.metric === 'cpu' ? '{value}%' : format, hideOverlap: true },
+      splitLine: { lineStyle: { color: line } },
+    },
+    series: props.series,
+  }, { notMerge: true })
+}
+
+function resize() {
+  if (!el.value?.clientWidth || !el.value.clientHeight) return
+  if (!chart) {
+    chart = echarts.init(el.value)
+  } else {
+    if (chart.getWidth() === el.value.clientWidth && chart.getHeight() === el.value.clientHeight) return
+    chart.resize()
+  }
+  render()
 }
 
 onMounted(() => {
-  chart = echarts.init(el.value)
-  render()
-  window.addEventListener('resize', resize)
+  resize()
+  observer = new ResizeObserver(resize)
+  observer.observe(el.value)
   window.addEventListener('probe-theme', render)
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', resize)
+  observer?.disconnect()
   window.removeEventListener('probe-theme', render)
-  chart && chart.dispose()
+  chart?.dispose()
+  chart = null
 })
-function resize() {
-  chart && chart.resize()
-}
-watch(() => [props.points, props.metric], render, { deep: true })
+watch(() => props.series, render, { flush: 'post' })
 </script>
 
 <template>
-  <div ref="el" class="chart"></div>
+  <div ref="el" class="chart" role="img" :aria-label="historyMetrics[metric].label + ' 历史趋势'"></div>
 </template>
 
 <style scoped>
-.chart {
-  width: 100%;
-  height: 260px;
+.chart { min-width: 0; width: 100%; height: 254px; }
+@container (max-width: 500px) {
+  .chart { height: 220px; }
 }
 </style>

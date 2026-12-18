@@ -3,6 +3,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"runtime"
 	"time"
@@ -18,11 +19,43 @@ import (
 	"github.com/shirou/gopsutil/v3/process"
 )
 
-// netCounter 记录上一次网络采样，用于计算速率。
+// 某方向读数回落时，暂存回落前的高位和时间。下一次增长若回到高位，
+// 则忽略中间的低读数；若仍低于高位，则确认计数器已重置。
+type counterReading struct {
+	value, beforeDrop uint64
+	beforeDropAt      time.Time
+}
+
+func (c *counterReading) advance(value uint64, prevAt, now time.Time) (delta uint64, speed float64) {
+	prev := c.value
+	c.value = value
+	if value < prev && c.beforeDrop == 0 {
+		c.beforeDrop, c.beforeDropAt = prev, prevAt
+	}
+	if value <= prev {
+		return 0, 0
+	}
+	if c.beforeDrop != 0 && value >= c.beforeDrop {
+		prev, prevAt = c.beforeDrop, c.beforeDropAt
+	}
+	c.beforeDrop, c.beforeDropAt = 0, time.Time{}
+	delta = value - prev
+	if elapsed := now.Sub(prevAt).Seconds(); elapsed > 0 {
+		speed = float64(delta) / elapsed
+	}
+	return delta, speed
+}
+
+type interfaceCounters struct {
+	in, out counterReading
+}
+
+// 同一采集器重连时保留标识和累计值。每张网卡独立计算，防止新增网卡的历史流量被算入。
 type netCounter struct {
-	lastIn   uint64
-	lastOut  uint64
-	lastTime time.Time
+	id                string
+	last              map[string]interfaceCounters
+	totalIn, totalOut uint64
+	lastTime          time.Time
 }
 
 // Collector 负责采集主机静态信息与动态指标。
@@ -108,12 +141,7 @@ func (c *Collector) Metrics(ctx context.Context) protocol.Metrics {
 
 	c.fillNetwork(&m)
 
-	if conns, err := net.Connections("tcp"); err == nil {
-		m.TCPConnCount = uint64(len(conns))
-	}
-	if conns, err := net.Connections("udp"); err == nil {
-		m.UDPConnCount = uint64(len(conns))
-	}
+	fillConnectionCounts(&m)
 	if pids, err := process.Pids(); err == nil {
 		m.ProcessCount = uint64(len(pids))
 	}
@@ -124,31 +152,39 @@ func (c *Collector) Metrics(ctx context.Context) protocol.Metrics {
 	return m
 }
 
-// fillNetwork 计算网络累计流量与瞬时速率。
+// fillNetwork 采集失败时不覆盖上一次成功的读数。
 func (c *Collector) fillNetwork(m *protocol.Metrics) {
-	counters, err := net.IOCounters(false)
+	counters, err := net.IOCounters(true)
 	if err != nil || len(counters) == 0 {
 		return
 	}
-	total := counters[0]
-	m.NetInTransfer = total.BytesRecv
-	m.NetOutTransfer = total.BytesSent
+	c.net.sample(m, counters, time.Now())
+}
 
-	now := time.Now()
-	if !c.net.lastTime.IsZero() {
-		elapsed := now.Sub(c.net.lastTime).Seconds()
-		if elapsed > 0 {
-			if total.BytesRecv >= c.net.lastIn {
-				m.NetInSpeed = uint64(float64(total.BytesRecv-c.net.lastIn) / elapsed)
-			}
-			if total.BytesSent >= c.net.lastOut {
-				m.NetOutSpeed = uint64(float64(total.BytesSent-c.net.lastOut) / elapsed)
-			}
-		}
+func (n *netCounter) sample(m *protocol.Metrics, counters []net.IOCountersStat, now time.Time) {
+	if n.id == "" {
+		n.id = rand.Text()
 	}
-	c.net.lastIn = total.BytesRecv
-	c.net.lastOut = total.BytesSent
-	c.net.lastTime = now
+	var down, up float64
+	next := make(map[string]interfaceCounters, len(counters))
+	for _, nic := range counters {
+		c, ok := n.last[nic.Name]
+		if !ok {
+			c.in.value, c.out.value = nic.BytesRecv, nic.BytesSent
+		} else {
+			in, inSpeed := c.in.advance(nic.BytesRecv, n.lastTime, now)
+			out, outSpeed := c.out.advance(nic.BytesSent, n.lastTime, now)
+			n.totalIn += in
+			n.totalOut += out
+			down += inSpeed
+			up += outSpeed
+		}
+		next[nic.Name] = c
+	}
+	m.NetCounterID = n.id
+	m.NetInTransfer, m.NetOutTransfer = n.totalIn, n.totalOut
+	m.NetInSpeed, m.NetOutSpeed = uint64(down), uint64(up)
+	n.last, n.lastTime = next, now
 }
 
 // rootPath 返回统计磁盘用量的根路径，按平台区分。

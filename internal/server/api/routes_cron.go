@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"probe/internal/server/cron"
 	"probe/internal/server/store"
 )
 
@@ -22,24 +23,38 @@ func (a *API) registerCronRoutes(mux *http.ServeMux) {
 	mux.Handle("/api/admin/exec", a.auth(http.HandlerFunc(a.handleExec)))
 }
 
+func readCronTask(w http.ResponseWriter, r *http.Request) (store.CronTask, bool) {
+	var c store.CronTask
+	if err := readJSON(r, &c); err != nil {
+		writeError(w, http.StatusBadRequest, "bad request")
+		return c, false
+	}
+	c.Schedule = strings.TrimSpace(c.Schedule)
+	c.ServerIDs = strings.ReplaceAll(c.ServerIDs, "，", ",")
+	if err := cron.ValidateTask(c); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return c, false
+	}
+	return c, true
+}
+
 func (a *API) handleCrons(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		list, err := a.deps.Store.ListCronTasks()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 			return
 		}
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:
-		var c store.CronTask
-		if err := readJSON(r, &c); err != nil {
-			writeError(w, http.StatusBadRequest, "bad request")
+		c, ok := readCronTask(w, r)
+		if !ok {
 			return
 		}
 		id, err := a.deps.Store.CreateCronTask(c)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 			return
 		}
 		a.reloadCron()
@@ -57,21 +72,20 @@ func (a *API) handleCronItem(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPut:
-		var c store.CronTask
-		if err := readJSON(r, &c); err != nil {
-			writeError(w, http.StatusBadRequest, "bad request")
+		c, ok := readCronTask(w, r)
+		if !ok {
 			return
 		}
 		c.ID = id
 		if err := a.deps.Store.UpdateCronTask(c); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 			return
 		}
 		a.reloadCron()
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case http.MethodDelete:
 		if err := a.deps.Store.DeleteCronTask(id); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 			return
 		}
 		a.reloadCron()
@@ -83,9 +97,10 @@ func (a *API) handleCronItem(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) handleTaskLogs(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	logs, err := a.deps.Store.ListTaskLogs(limit)
+	// 每条日志最多 64 KiB，避免一次请求加载全部输出。
+	logs, err := a.deps.Store.ListTaskLogs(min(limit, 100))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 		return
 	}
 	writeJSON(w, http.StatusOK, logs)
@@ -110,31 +125,21 @@ func (a *API) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "server_id and command required")
 		return
 	}
-	// 已绑定 TG 时提醒有人通过面板下发命令。
-	srvName := strconv.FormatUint(body.ServerID, 10)
-	if servers, e := a.deps.Store.ListServers(); e == nil {
-		for _, s := range servers {
-			if s.ID == body.ServerID {
-				srvName = s.Name
-				break
-			}
-		}
+	if body.Timeout < 0 || body.Timeout > 3600 {
+		writeError(w, 400, "执行超时应在 0 到 3600 秒之间")
+		return
 	}
-	a.notifyTG("远程命令执行提醒",
-		"面板向服务器「"+srvName+"」下发了命令：\n"+body.Command+
-			"\n时间："+time.Now().Format("2006-01-02 15:04:05")+"\n来源 IP："+clientIP(r))
-
 	output, err := a.deps.Dispatcher.RunCommand(body.ServerID, body.Command, body.Timeout)
-	logEntry := store.TaskLog{ServerID: body.ServerID, Success: err == nil, Output: output}
+	result := "成功"
 	resp := map[string]any{"output": output, "success": err == nil}
 	if err != nil {
+		result = "失败"
 		resp["error"] = err.Error()
-		if logEntry.Output != "" {
-			logEntry.Output += "\n"
-		}
-		logEntry.Output += "错误: " + err.Error()
 	}
-	_ = a.deps.Store.AddTaskLog(logEntry)
+	// 仅在当前管理员的即时响应中显示输出。日志和提醒均不含命令或错误原文。
+	_ = a.deps.Store.AddTaskLog(store.TaskLog{ServerID: body.ServerID, Success: err == nil})
+	a.notifyTG("远程命令执行提醒", "服务器 #"+strconv.FormatUint(body.ServerID, 10)+" 执行"+result+
+		"\n时间："+time.Now().Format("2006-01-02 15:04:05")+"\n来源 IP："+clientIP(r))
 	writeJSON(w, http.StatusOK, resp)
 }
 

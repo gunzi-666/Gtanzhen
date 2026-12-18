@@ -49,6 +49,7 @@ func (m *Message) Decode(v any) error {
 
 // AuthRequest Agent -> 面板：认证请求。
 type AuthRequest struct {
+	TaskSession  string `json:"task_session,omitempty"` // 每次连接由 Agent 生成，重启前的签名不再有效
 	Secret       string `json:"secret"`
 	AgentVersion string `json:"agent_version"`
 }
@@ -82,12 +83,14 @@ type HostInfo struct {
 
 // Metrics 动态运行时指标。
 type Metrics struct {
-	CPU            float64 `json:"cpu"`      // 使用率百分比 0-100
-	MemUsed        uint64  `json:"mem_used"` // 字节
-	SwapUsed       uint64  `json:"swap_used"`
-	DiskUsed       uint64  `json:"disk_used"`
-	NetInSpeed     uint64  `json:"net_in_speed"`  // 字节/秒
-	NetOutSpeed    uint64  `json:"net_out_speed"` // 字节/秒
+	CPU         float64 `json:"cpu"`      // 使用率百分比 0-100
+	MemUsed     uint64  `json:"mem_used"` // 字节
+	SwapUsed    uint64  `json:"swap_used"`
+	DiskUsed    uint64  `json:"disk_used"`
+	NetInSpeed  uint64  `json:"net_in_speed"`  // 字节/秒
+	NetOutSpeed uint64  `json:"net_out_speed"` // 字节/秒
+	// 新 Agent 按采集器实例累计，断线重连时保留；旧 Agent 没有标识，使用系统累计值。
+	NetCounterID   string  `json:"net_counter_id,omitempty"`
 	NetInTransfer  uint64  `json:"net_in_transfer"`  // 累计入向字节
 	NetOutTransfer uint64  `json:"net_out_transfer"` // 累计出向字节
 	Load1          float64 `json:"load1"`
@@ -95,8 +98,11 @@ type Metrics struct {
 	Load15         float64 `json:"load15"`
 	TCPConnCount   uint64  `json:"tcp_conn_count"`
 	UDPConnCount   uint64  `json:"udp_conn_count"`
-	ProcessCount   uint64  `json:"process_count"`
-	Uptime         uint64  `json:"uptime"` // 秒
+	// 缺省为 false，兼容没有可用性标记的旧 Agent。
+	TCPUnavailable bool   `json:"tcp_unavailable,omitempty"`
+	UDPUnavailable bool   `json:"udp_unavailable,omitempty"`
+	ProcessCount   uint64 `json:"process_count"`
+	Uptime         uint64 `json:"uptime"` // 秒
 }
 
 // TaskType 任务类型。
@@ -117,15 +123,16 @@ const (
 )
 
 // TaskDispatch 面板 -> Agent：下发的任务。
-// 对于 exec_command，Sign / Nonce / SignTs 共同用于防重放。
+// exec_command 和 upgrade 的完整任务都需要签名和一次性随机串。
 type TaskDispatch struct {
-	TaskID  string   `json:"task_id"`
-	Type    TaskType `json:"type"`
-	Target  string   `json:"target"`            // ping/tcping/http 的目标；exec 时为命令
-	Timeout int      `json:"timeout,omitempty"` // 秒
-	Sign    string   `json:"sign,omitempty"`    // exec_command 的 HMAC 签名
-	Nonce   string   `json:"nonce,omitempty"`   // 防重放随机串
-	SignTs  int64    `json:"sign_ts,omitempty"` // 签名时间戳（Unix 秒），用于新鲜度校验
+	TaskSession string   `json:"task_session,omitempty"`
+	TaskID      string   `json:"task_id"`
+	Type        TaskType `json:"type"`
+	Target      string   `json:"target"`            // ping/tcping/http 的目标；exec 时为命令
+	Timeout     int      `json:"timeout,omitempty"` // 秒
+	Sign        string   `json:"sign,omitempty"`    // v2 HMAC-SHA256 签名
+	Nonce       string   `json:"nonce,omitempty"`   // 防重放随机串
+	SignTs      int64    `json:"sign_ts,omitempty"` // 签名时间戳（Unix 秒），用于新鲜度校验
 }
 
 // TaskResult Agent -> 面板：任务执行结果。

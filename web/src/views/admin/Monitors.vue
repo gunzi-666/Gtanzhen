@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { api } from '../../api'
 import { confirmDialog } from '../../dialog'
 
@@ -8,6 +8,7 @@ const servers = ref([])
 const showModal = ref(false)
 const editing = ref(null)
 const form = ref(defaultForm())
+const targetExists = computed(() => servers.value.some(s => s.id === form.value.server_id))
 
 function defaultForm() {
   return { name: '', type: 'http_get', target: '', server_id: 0, interval: 60, enabled: true }
@@ -55,7 +56,7 @@ async function remove(m) {
 const typeLabel = { ping: 'Ping', tcping: 'TCP', http_get: 'HTTP' }
 function serverName(id) {
   const s = servers.value.find((x) => x.id === id)
-  return s ? s.name : `#${id}`
+  return s ? s.name : id ? `已移除的节点 #${id}` : '未选择节点'
 }
 onMounted(load)
 </script>
@@ -69,12 +70,12 @@ onMounted(load)
 
     <div class="card">
       <table>
-        <thead><tr><th>名称</th><th>类型</th><th>目标</th><th>探测节点</th><th>间隔</th><th>状态</th><th></th></tr></thead>
+        <thead><tr><th>名称</th><th>类型</th><th>目标</th><th>探测节点</th><th>间隔</th><th>状态</th><th class="row-actions">操作</th></tr></thead>
         <tbody>
           <tr v-for="m in monitors" :key="m.id">
             <td>{{ m.name }}</td>
             <td><span class="chip">{{ typeLabel[m.type] || m.type }}</span></td>
-            <td class="muted">{{ m.target }}</td>
+            <td class="muted target">{{ m.target }}</td>
             <td class="muted">{{ serverName(m.server_id) }}</td>
             <td>{{ m.interval }}s</td>
             <td><span class="badge" :class="m.enabled ? 'online' : 'offline'">{{ m.enabled ? '启用' : '停用' }}</span></td>
@@ -107,6 +108,9 @@ onMounted(load)
         <div class="form-row">
           <label>探测节点（由哪台服务器发起）</label>
           <select v-model.number="form.server_id">
+            <option v-if="!targetExists" :value="form.server_id" disabled>
+              {{ form.server_id ? serverName(form.server_id) : '请先添加服务器' }}
+            </option>
             <option v-for="s in servers" :key="s.id" :value="s.id">{{ s.name }}</option>
           </select>
         </div>
@@ -114,7 +118,7 @@ onMounted(load)
         <div class="form-row checkbox-row"><label><input type="checkbox" v-model="form.enabled" class="cb" /> 启用</label></div>
         <div class="actions">
           <button class="ghost" @click="showModal = false">取消</button>
-          <button @click="save">保存</button>
+          <button :disabled="!targetExists && (!editing || form.enabled)" @click="save">保存</button>
         </div>
       </div>
     </div>
@@ -122,6 +126,6 @@ onMounted(load)
 </template>
 
 <style scoped>
-.row-actions { display: flex; gap: 6px; }
+.target { min-width: 10em; }
 .checkbox-row .cb { width: auto; margin-right: 6px; }
 </style>

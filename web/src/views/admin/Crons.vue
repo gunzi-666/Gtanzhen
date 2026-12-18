@@ -1,8 +1,9 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { api } from '../../api'
 import { fmtTime } from '../../format'
 import { confirmDialog } from '../../dialog'
+import { toast } from '../../clipboard'
 
 const crons = ref([])
 const servers = ref([])
@@ -10,12 +11,14 @@ const logs = ref([])
 const showModal = ref(false)
 const editing = ref(null)
 const form = ref(defaultForm())
+const saving = ref(false)
 
 // 立即执行控制台。
 const execServer = ref(0)
 const execCmd = ref('')
 const execOutput = ref('')
 const execRunning = ref(false)
+const targetExists = computed(() => servers.value.some(s => s.id === execServer.value))
 
 function defaultForm() {
   return { name: '', command: '', schedule: '0 * * * *', server_ids: '', enabled: true }
@@ -42,14 +45,22 @@ function openEdit(c) {
 }
 
 async function save() {
-  if (!form.value.name.trim() || !form.value.command.trim()) return
-  if (editing.value) {
-    await api.put(`/api/admin/crons/${editing.value.id}`, form.value)
-  } else {
-    await api.post('/api/admin/crons', form.value)
+  if (saving.value) return
+  if (!form.value.name.trim() || !form.value.command.trim()) return toast('请填写任务名称和命令')
+  saving.value = true
+  try {
+    if (editing.value) {
+      await api.put(`/api/admin/crons/${editing.value.id}`, form.value)
+    } else {
+      await api.post('/api/admin/crons', form.value)
+    }
+    showModal.value = false
+    await load().catch(() => toast('已保存，请刷新列表查看最新数据'))
+  } catch (e) {
+    toast(e.message || '计划任务保存失败', 3000)
+  } finally {
+    saving.value = false
   }
-  showModal.value = false
-  await load()
 }
 
 async function remove(c) {
@@ -59,7 +70,7 @@ async function remove(c) {
 }
 
 async function runExec() {
-  if (!execCmd.value.trim() || !execServer.value) return
+  if (execRunning.value || !execCmd.value.trim() || !targetExists.value) return
   execRunning.value = true
   execOutput.value = '执行中...'
   try {
@@ -69,7 +80,7 @@ async function runExec() {
     execOutput.value = '请求失败：' + e.message
   } finally {
     execRunning.value = false
-    load()
+    load().catch(() => toast('执行日志刷新失败'))
   }
 }
 
@@ -89,11 +100,11 @@ onMounted(load)
 
     <div class="card">
       <table>
-        <thead><tr><th>名称</th><th>命令</th><th>调度(cron)</th><th>目标</th><th>状态</th><th></th></tr></thead>
+        <thead><tr><th>名称</th><th>命令</th><th>调度(cron)</th><th>目标</th><th>状态</th><th class="row-actions">操作</th></tr></thead>
         <tbody>
           <tr v-for="c in crons" :key="c.id">
             <td>{{ c.name }}</td>
-            <td><code class="cmd">{{ c.command }}</code></td>
+            <td class="command-cell"><code class="cmd">{{ c.command }}</code></td>
             <td class="muted">{{ c.schedule }}</td>
             <td class="muted">{{ c.server_ids || '-' }}</td>
             <td><span class="badge" :class="c.enabled ? 'online' : 'offline'">{{ c.enabled ? '启用' : '停用' }}</span></td>
@@ -110,34 +121,35 @@ onMounted(load)
     <h3 style="margin-top:28px">立即执行</h3>
     <div class="card exec-console">
       <div class="exec-controls">
-        <select v-model.number="execServer" class="exec-server">
+        <select v-model.number="execServer" class="exec-server" aria-label="执行服务器" :disabled="execRunning">
+          <option v-if="!targetExists" :value="execServer" disabled>{{ servers.length ? '请重新选择服务器' : '暂无服务器' }}</option>
           <option v-for="s in servers" :key="s.id" :value="s.id">{{ s.name }}</option>
         </select>
-        <input v-model="execCmd" placeholder="输入要在目标服务器执行的命令" @keyup.enter="runExec" />
-        <button :disabled="execRunning" @click="runExec">执行</button>
+        <input v-model="execCmd" :disabled="execRunning" placeholder="输入要在目标服务器执行的命令" @keyup.enter="runExec" />
+        <button :disabled="execRunning || !targetExists || !execCmd.trim()" @click="runExec">执行</button>
       </div>
       <pre v-if="execOutput" class="exec-output">{{ execOutput }}</pre>
       <div class="muted warn-note">注意：远程执行为高危操作，命令经面板签名后下发；Agent 可用 -disable-command 单方面禁用。</div>
     </div>
 
     <h3 style="margin-top:28px">执行日志</h3>
+    <p class="muted">仅记录执行状态，命令输出只在本次执行时显示。</p>
     <div class="card">
       <table>
-        <thead><tr><th>时间</th><th>服务器</th><th>类型</th><th>结果</th><th>输出</th></tr></thead>
+        <thead><tr><th>时间</th><th>服务器</th><th>类型</th><th>结果</th></tr></thead>
         <tbody>
           <tr v-for="l in logs" :key="l.id">
             <td class="muted">{{ fmtTime(l.created_at) }}</td>
             <td>{{ serverName(l.server_id) }}</td>
             <td>{{ l.cron_id ? '计划' : '手动' }}</td>
             <td><span class="badge" :class="l.success ? 'online' : 'offline'">{{ l.success ? '成功' : '失败' }}</span></td>
-            <td><code class="log-out">{{ (l.output || '').slice(0, 200) }}</code></td>
           </tr>
-          <tr v-if="logs.length === 0"><td colspan="5" class="muted" style="text-align:center">暂无日志</td></tr>
+          <tr v-if="logs.length === 0"><td colspan="4" class="muted" style="text-align:center">暂无日志</td></tr>
         </tbody>
       </table>
     </div>
 
-    <div v-if="showModal" class="modal-mask" @click.self="showModal = false">
+    <div v-if="showModal" class="modal-mask" @click.self="!saving && (showModal = false)">
       <div class="modal">
         <h3>{{ editing ? '编辑' : '添加' }}计划任务</h3>
         <div class="form-row"><label>名称</label><input v-model="form.name" /></div>
@@ -149,8 +161,8 @@ onMounted(load)
         <div class="form-row"><label>目标服务器 ID（逗号分隔）</label><input v-model="form.server_ids" placeholder="例如 1,2" /></div>
         <div class="form-row checkbox-row"><label><input type="checkbox" v-model="form.enabled" class="cb" /> 启用</label></div>
         <div class="actions">
-          <button class="ghost" @click="showModal = false">取消</button>
-          <button @click="save">保存</button>
+          <button class="ghost" :disabled="saving" @click="showModal = false">取消</button>
+          <button :disabled="saving" @click="save">保存</button>
         </div>
       </div>
     </div>
@@ -158,11 +170,15 @@ onMounted(load)
 </template>
 
 <style scoped>
-.row-actions { display: flex; gap: 6px; }
 .checkbox-row .cb { width: auto; margin-right: 6px; }
-.cmd, .log-out { font-family: monospace; font-size: 12px; }
-.exec-controls { display: flex; gap: 10px; }
-.exec-server { width: 180px; }
+.command-cell { min-width: 12em; }
+.cmd { font-family: monospace; font-size: 12px; white-space: pre-wrap; }
+.exec-controls { display: grid; grid-template-columns: 180px minmax(0, 1fr) auto; gap: 10px; }
+.exec-controls > * { min-width: 0; }
+@media (max-width: 540px) {
+  .exec-controls { grid-template-columns: minmax(0, 1fr) auto; }
+  .exec-server { grid-column: 1 / -1; }
+}
 .exec-output {
   background: var(--bg-soft);
   padding: 12px;

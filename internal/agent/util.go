@@ -8,7 +8,6 @@ import (
 var (
 	errUnexpected   = errors.New("unexpected message type")
 	errAuthRejected = errors.New("auth rejected")
-	errNoConn       = errors.New("no active connection")
 )
 
 func marshal(v any) ([]byte, error) {

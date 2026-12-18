@@ -47,7 +47,7 @@ export function confirmDialog(message, { title = '确认操作', okText = '确�
     }
     const onKey = (e) => {
       if (e.key === 'Escape') close(false)
-      if (e.key === 'Enter') close(true)
+      // Enter 交由当前聚焦的按钮处理，聚焦「取消」时不能误确认。
     }
 
     btnCancel.addEventListener('click', () => close(false))
@@ -84,5 +84,45 @@ export function alertDialog(message, { title = '提示', okText = '确定' } = {
 
     document.body.appendChild(mask)
     btnOk.focus()
+  })
+}
+
+// 原生 dialog 能盖住分组等已打开的模态窗口。确认口令仅在本次请求使用。
+export function requestPassword() {
+  return new Promise((resolve) => {
+    const modal = document.createElement('dialog')
+    modal.className = 'modal confirm-modal'
+    modal.style.color = 'var(--text)'
+    const form = document.createElement('form')
+    const heading = document.createElement('h3')
+    heading.textContent = '请再次验证管理员身份'
+    const input = document.createElement('input')
+    input.type = 'password'
+    input.placeholder = '管理员密码'
+    input.autocomplete = 'current-password'
+    input.required = true
+    const actions = document.createElement('div')
+    actions.className = 'actions'
+    const cancel = document.createElement('button')
+    cancel.type = 'button'
+    cancel.textContent = '取消'
+    cancel.className = 'ghost'
+    const confirm = document.createElement('button')
+    confirm.textContent = '验证并继续'
+    form.append(heading, input, actions)
+    actions.append(cancel, confirm)
+    modal.append(form)
+    const finish = (value) => {
+      input.value = ''
+      modal.close()
+      modal.remove()
+      resolve(value)
+    }
+    cancel.onclick = () => finish(null)
+    modal.oncancel = (event) => { event.preventDefault(); finish(null) }
+    form.onsubmit = (event) => { event.preventDefault(); finish(input.value) }
+    document.body.append(modal)
+    modal.showModal()
+    input.focus()
   })
 }

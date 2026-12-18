@@ -18,7 +18,6 @@ type State struct {
 	IP           string             `json:"-"` // Agent 连接来源 IP，仅供管理后台，不随公开接口输出
 	Host         *protocol.HostInfo `json:"host,omitempty"`
 	Metrics      *protocol.Metrics  `json:"metrics,omitempty"`
-	connID       uint64             // 当前占用连接的自增 id，用于处理重复连接
 
 	// notifiedOffline 标记是否已发过离线告警。
 	// 断连后立即置 Online=false（界面即时反馈），但告警要等宽限期后
@@ -37,19 +36,19 @@ type Authenticator func(secret string) (id uint64, name string, ok bool)
 
 // Hub 是连接中枢。
 type Hub struct {
-	mu       sync.RWMutex
-	conns    map[uint64]*conn // serverID -> 连接
-	states   map[uint64]*State
-	connSeq  uint64
+	admission sync.RWMutex // 密钥撤销与认证登记串行
+	mu        sync.RWMutex
+	conns     map[uint64]*conn // serverID -> 连接
+	states    map[uint64]*State
 
-	auth          Authenticator
-	onMetrics     MetricsHandler
-	onTaskResult  TaskResultHandler
-	onOnline      OnlineHandler
-	onConnect     ConnectHandler
-	onHostIP      HostIPHandler
-	reportPeriod  int
-	offlineAfter  time.Duration
+	auth         Authenticator
+	onMetrics    MetricsHandler
+	onTaskResult TaskResultHandler
+	onOnline     OnlineHandler
+	onConnect    ConnectHandler
+	onHostIP     HostIPHandler
+	reportPeriod int
+	offlineAfter time.Duration
 }
 
 // ConnectHandler 在每次 Agent 成功接入时回调（含重连），用于持久化来源 IP 等。
@@ -119,15 +118,42 @@ func (h *Hub) StateOf(id uint64) (State, bool) {
 	return *s, true
 }
 
+// TaskSession 是 Agent 本次会话的随机标识，只用于任务签名。
+func (h *Hub) TaskSession(serverID uint64) (string, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	c := h.conns[serverID]
+	if c == nil || h.states[serverID] == nil || !h.states[serverID].Online {
+		return "", false
+	}
+	return c.taskSession, true
+}
+
 // Dispatch 向指定服务器下发任务，返回是否成功送达。
 func (h *Hub) Dispatch(serverID uint64, task protocol.TaskDispatch) bool {
 	h.mu.RLock()
-	c, ok := h.conns[serverID]
+	c := h.conns[serverID]
+	s := h.states[serverID]
+	ready := c != nil && s != nil && s.Online
 	h.mu.RUnlock()
-	if !ok {
+	if !ready || (task.TaskSession != "" && task.TaskSession != c.taskSession) {
 		return false
 	}
 	return c.sendTask(task) == nil
+}
+
+// ForgetServer 注销已删除的服务器，避免残留连接和后续离线告警。
+func (h *Hub) ForgetServer(id uint64) {
+	h.admission.Lock()
+	defer h.admission.Unlock()
+	h.mu.Lock()
+	c := h.conns[id]
+	delete(h.conns, id)
+	delete(h.states, id)
+	h.mu.Unlock()
+	if c != nil {
+		c.ws.Close()
+	}
 }
 
 // IsOnline 报告服务器是否在线。

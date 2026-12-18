@@ -5,13 +5,16 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 )
 
 // Store 封装数据库连接。
 type Store struct {
-	db *sql.DB
+	db                 *sql.DB
+	trafficStmt        *sql.Stmt
+	alertRulesRevision atomic.Uint64
 }
 
 // Open 打开（或创建）数据库并初始化表结构。
@@ -24,10 +27,17 @@ func Open(path string) (*Store, error) {
 	// SQLite 写入是串行的，限制连接数避免 "database is locked"。
 	db.SetMaxOpenConns(1)
 	if err := db.Ping(); err != nil {
+		db.Close()
 		return nil, err
 	}
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	s.trafficStmt, err = db.Prepare(updateTrafficSQL)
+	if err != nil {
+		db.Close()
 		return nil, err
 	}
 	return s, nil
@@ -69,6 +79,8 @@ func (s *Store) migrate() error {
 			net_in       INTEGER NOT NULL,
 			net_out      INTEGER NOT NULL,
 			load1        REAL NOT NULL,
+			tcp_conn_count REAL,
+			udp_conn_count REAL,
 			PRIMARY KEY (server_id, ts)
 		)`,
 		`CREATE TABLE IF NOT EXISTS metrics_hour (
@@ -81,6 +93,8 @@ func (s *Store) migrate() error {
 			net_in       INTEGER NOT NULL,
 			net_out      INTEGER NOT NULL,
 			load1        REAL NOT NULL,
+			tcp_conn_count REAL,
+			udp_conn_count REAL,
 			PRIMARY KEY (server_id, ts)
 		)`,
 		`CREATE TABLE IF NOT EXISTS traffic_monthly (
@@ -90,6 +104,9 @@ func (s *Store) migrate() error {
 			out_bytes    INTEGER NOT NULL DEFAULT 0,
 			last_in      INTEGER NOT NULL DEFAULT 0,
 			last_out     INTEGER NOT NULL DEFAULT 0,
+			counter_id   TEXT NOT NULL DEFAULT '',
+			before_drop_in INTEGER,
+			before_drop_out INTEGER,
 			PRIMARY KEY (server_id, year_month)
 		)`,
 		`CREATE TABLE IF NOT EXISTS alert_rules (
@@ -128,6 +145,7 @@ func (s *Store) migrate() error {
 			server_id    INTEGER NOT NULL,
 			interval     INTEGER NOT NULL DEFAULT 60,
 			enabled      INTEGER NOT NULL DEFAULT 1,
+			revision     INTEGER NOT NULL DEFAULT 0,
 			created_at   INTEGER NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS monitor_results (
@@ -136,6 +154,7 @@ func (s *Store) migrate() error {
 			success      INTEGER NOT NULL,
 			delay        REAL NOT NULL,
 			message      TEXT NOT NULL DEFAULT '',
+			revision     INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (monitor_id, ts)
 		)`,
 		`CREATE TABLE IF NOT EXISTS cron_tasks (
@@ -156,6 +175,11 @@ func (s *Store) migrate() error {
 			output       TEXT NOT NULL DEFAULT '',
 			created_at   INTEGER NOT NULL
 		)`,
+		`CREATE INDEX IF NOT EXISTS metrics_minute_ts ON metrics_minute(ts)`,
+		`CREATE INDEX IF NOT EXISTS metrics_hour_ts ON metrics_hour(ts)`,
+		`CREATE INDEX IF NOT EXISTS monitor_results_ts ON monitor_results(ts)`,
+		`CREATE INDEX IF NOT EXISTS task_logs_created_at ON task_logs(created_at)`,
+		`CREATE INDEX IF NOT EXISTS alert_events_created_at ON alert_events(created_at)`,
 		`CREATE TABLE IF NOT EXISTS settings (
 			key          TEXT PRIMARY KEY,
 			value        TEXT NOT NULL
@@ -175,5 +199,58 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE servers ADD COLUMN last_ipv4 TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE servers ADD COLUMN last_ipv6 TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE servers ADD COLUMN reset_day INTEGER NOT NULL DEFAULT 1`)
+	// 旧配置和旧结果都属于第 0 版。变更探测目标时只增加配置版本，不删除历史。
+	for _, table := range []string{"monitors", "monitor_results"} {
+		if err := s.ensureColumn(table, "revision", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS monitor_results_revision_ts ON monitor_results(monitor_id,revision,ts)`); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("traffic_monthly", "counter_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	for _, column := range []string{"before_drop_in", "before_drop_out"} {
+		if err := s.ensureColumn("traffic_monthly", column, "INTEGER"); err != nil {
+			return err
+		}
+	}
+	// 旧账单仅记录 YYYY-MM，按升级时服务器的重置日补齐，保留原计数与累计量。
+	// 仅迁移未带日期的记录，后续调整重置日不会再改写历史账期。
+	if _, err := s.db.Exec(`UPDATE traffic_monthly
+		SET year_month=year_month || printf('-%02d',coalesce(
+			(SELECT reset_day FROM servers WHERE id=traffic_monthly.server_id),1))
+		WHERE length(year_month)=7`); err != nil {
+		return fmt.Errorf("migrate traffic periods: %w", err)
+	}
+	// 不回填旧的连接数。NULL 表示当时未采集，0 表示确实没有连接。
+	for _, table := range []string{"metrics_minute", "metrics_hour"} {
+		for _, column := range []string{"tcp_conn_count", "udp_conn_count"} {
+			if err := s.ensureColumn(table, column, "REAL"); err != nil {
+				return err
+			}
+		}
+	}
+	// 修改重置日后可能重新进入旧周期，旧基准不能跨周期复用。
+	_, err := s.db.Exec(`CREATE TRIGGER IF NOT EXISTS reset_traffic_baseline
+		AFTER UPDATE OF reset_day ON servers WHEN OLD.reset_day <> NEW.reset_day
+		BEGIN UPDATE traffic_monthly SET counter_id='' WHERE server_id=NEW.id; END`)
+	if err != nil {
+		return err
+	}
 	return nil
+}
+
+// ensureColumn 用于旧库升级，参数仅来自 migrate 中固定的表结构。
+func (s *Store) ensureColumn(table, column, definition string) error {
+	var exists bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)`, table, column).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	_, err := s.db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition)
+	return err
 }

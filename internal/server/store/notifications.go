@@ -8,14 +8,14 @@ type Notification struct {
 	ID        uint64 `json:"id"`
 	Name      string `json:"name"`
 	Type      string `json:"type"`
-	Config    string `json:"config"`
+	Config    string `json:"config,omitempty"`
 	Enabled   bool   `json:"enabled"`
 	CreatedAt int64  `json:"created_at"`
 }
 
-// ListNotifications 返回全部通知渠道。
+// ListNotifications 只读取列表所需的元信息，渠道配置按需单独读取。
 func (s *Store) ListNotifications() ([]Notification, error) {
-	rows, err := s.db.Query(`SELECT id,name,type,config,enabled,created_at FROM notifications ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,name,type,enabled,created_at FROM notifications ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -24,7 +24,7 @@ func (s *Store) ListNotifications() ([]Notification, error) {
 	for rows.Next() {
 		var n Notification
 		var enabled int
-		if err := rows.Scan(&n.ID, &n.Name, &n.Type, &n.Config, &enabled, &n.CreatedAt); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.Type, &enabled, &n.CreatedAt); err != nil {
 			return nil, err
 		}
 		n.Enabled = enabled == 1
@@ -59,11 +59,11 @@ func (s *Store) CreateNotification(n Notification) (uint64, error) {
 	return uint64(id), nil
 }
 
-// UpdateNotification 更新通知渠道。
-func (s *Store) UpdateNotification(n Notification) error {
+// UpdateNotification 仅在用于合并凭据的配置仍未变化时写入，防止并发编辑把已更替的秘密写回。
+func (s *Store) UpdateNotification(n, previous Notification) error {
 	res, err := s.db.Exec(
-		`UPDATE notifications SET name=?,type=?,config=?,enabled=? WHERE id=?`,
-		n.Name, n.Type, n.Config, boolInt(n.Enabled), n.ID,
+		`UPDATE notifications SET name=?,type=?,config=?,enabled=? WHERE id=? AND type=? AND config=?`,
+		n.Name, n.Type, n.Config, boolInt(n.Enabled), n.ID, previous.Type, previous.Config,
 	)
 	if err != nil {
 		return err

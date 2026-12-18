@@ -1,7 +1,7 @@
 // 通用格式化工具。
 
 export function fmtBytes(n) {
-  if (!n && n !== 0) return '-'
+  if (!Number.isFinite(n) || n < 0) return '—'
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
   let i = 0
   let v = n
@@ -13,11 +13,12 @@ export function fmtBytes(n) {
 }
 
 export function fmtSpeed(n) {
-  return `${fmtBytes(n)}/s`
+  return Number.isFinite(n) && n >= 0 ? `${fmtBytes(n)}/s` : '—'
 }
 
 export function fmtUptime(sec) {
-  if (!sec) return '-'
+  if (!Number.isFinite(sec) || sec < 0) return '—'
+  if (sec < 60) return `${Math.floor(sec)}秒`
   const d = Math.floor(sec / 86400)
   const h = Math.floor((sec % 86400) / 3600)
   const m = Math.floor((sec % 3600) / 60)
@@ -27,11 +28,11 @@ export function fmtUptime(sec) {
 }
 
 export function fmtPercent(v) {
-  return `${(v || 0).toFixed(1)}%`
+  return Number.isFinite(v) && v >= 0 ? `${v.toFixed(1)}%` : '—'
 }
 
 export function fmtTime(unix) {
-  if (!unix) return '-'
+  if (!Number.isFinite(unix) || unix <= 0) return '—'
   return new Date(unix * 1000).toLocaleString()
 }
 

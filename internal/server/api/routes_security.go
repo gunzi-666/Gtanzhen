@@ -27,6 +27,7 @@ const codeTTL = 10 * time.Minute
 
 // verifyCode 一条待校验的验证码。
 type verifyCode struct {
+	session  string
 	code     string
 	expires  time.Time
 	attempts int
@@ -35,27 +36,37 @@ type verifyCode struct {
 	pendingChat  string
 }
 
-// codeStore 按用途（bind / password）存放验证码，全局单管理员场景下无需按用户区分。
+// 每个面板的验证码只供发起验证的会话及相应用途使用。
 type codeStore struct {
 	mu    sync.Mutex
 	codes map[string]*verifyCode
 }
 
-var vcodes = codeStore{codes: map[string]*verifyCode{}}
+func (cs *codeStore) clear() {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	clear(cs.codes)
+}
 
 func (cs *codeStore) put(purpose string, vc *verifyCode) {
 	cs.mu.Lock()
+	if cs.codes == nil {
+		cs.codes = make(map[string]*verifyCode)
+	}
 	cs.codes[purpose] = vc
 	cs.mu.Unlock()
 }
 
 // check 校验并在成功时消费验证码；连续 5 次失败或过期即作废。
-func (cs *codeStore) check(purpose, code string) (*verifyCode, bool) {
+func (cs *codeStore) check(purpose, session, code string) (*verifyCode, bool) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	vc, ok := cs.codes[purpose]
 	if !ok || time.Now().After(vc.expires) {
 		delete(cs.codes, purpose)
+		return nil, false
+	}
+	if vc.session != session || session == "" {
 		return nil, false
 	}
 	if subtle.ConstantTimeCompare([]byte(vc.code), []byte(code)) != 1 {
@@ -102,17 +113,6 @@ func (a *API) notifyTG(title, body string) {
 	}()
 }
 
-// clientIP 尽量取真实来源 IP（考虑反代头）。
-func clientIP(r *http.Request) string {
-	if v := r.Header.Get("X-Forwarded-For"); v != "" {
-		return strings.TrimSpace(strings.SplitN(v, ",", 2)[0])
-	}
-	if v := r.Header.Get("X-Real-IP"); v != "" {
-		return v
-	}
-	return r.RemoteAddr
-}
-
 // GET /api/admin/security：当前安全状态。
 func (a *API) handleSecurityInfo(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -121,8 +121,8 @@ func (a *API) handleSecurityInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	token := a.deps.Store.GetSetting(settingTGToken, "")
 	masked := ""
-	if len(token) > 8 {
-		masked = token[:6] + "..." + token[len(token)-4:]
+	if len(token) > 16 {
+		masked = "…" + token[len(token)-4:]
 	} else if token != "" {
 		masked = "已设置"
 	}
@@ -158,10 +158,10 @@ func (a *API) handleTGBindCode(w http.ResponseWriter, r *http.Request) {
 	code := genCode()
 	if err := alert.SendTelegram(body.BotToken, body.ChatID,
 		"探针面板绑定验证", "验证码："+code+"\n10 分钟内有效。若非本人操作请忽略。"); err != nil {
-		writeError(w, http.StatusBadGateway, "发送失败，请检查 Token/Chat ID："+err.Error())
+		writeError(w, http.StatusBadGateway, "发送失败，请检查通知渠道配置")
 		return
 	}
-	vcodes.put("bind", &verifyCode{
+	a.codes.put("bind", &verifyCode{session: cookieValue(r, sessionCookie),
 		code: code, expires: time.Now().Add(codeTTL),
 		pendingToken: body.BotToken, pendingChat: body.ChatID,
 	})
@@ -181,30 +181,45 @@ func (a *API) handleTGBind(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad request")
 		return
 	}
-	vc, ok := vcodes.check("bind", strings.TrimSpace(body.Code))
+	a.policyMu.Lock()
+	defer a.policyMu.Unlock()
+	if !a.sessions.valid(cookieValue(r, sessionCookie)) {
+		writeError(w, 401, "unauthorized")
+		return
+	}
+	vc, ok := a.codes.check("bind", cookieValue(r, sessionCookie), strings.TrimSpace(body.Code))
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "验证码错误或已过期")
 		return
 	}
-	if err := a.deps.Store.SetSetting(settingTGToken, vc.pendingToken); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	settings := map[string]string{settingTGToken: vc.pendingToken, settingTGChat: vc.pendingChat}
+	if !a.tgBound() {
+		// 旧版本解绑后可能遗留开启的提醒，不能自动转发给新绑定的会话。
+		settings[settingExpireEnabled] = "0"
+	}
+	if err := a.deps.Store.SetSettings(settings); err != nil {
+		writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 		return
 	}
-	if err := a.deps.Store.SetSetting(settingTGChat, vc.pendingChat); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	a.codes.clear()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // POST /api/admin/tg/unbind：解除绑定。
 func (a *API) handleTGUnbind(w http.ResponseWriter, r *http.Request) {
+	a.policyMu.Lock()
+	defer a.policyMu.Unlock()
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	_ = a.deps.Store.SetSetting(settingTGToken, "")
-	_ = a.deps.Store.SetSetting(settingTGChat, "")
+	if err := a.deps.Store.SetSettings(map[string]string{
+		settingTGToken: "", settingTGChat: "", settingExpireEnabled: "0",
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
+		return
+	}
+	a.codes.clear()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -224,10 +239,10 @@ func (a *API) handlePasswordCode(w http.ResponseWriter, r *http.Request) {
 		a.deps.Store.GetSetting(settingTGChat, ""),
 		"探针面板修改密码验证", "验证码："+code+"\n10 分钟内有效。若非本人操作，请立即检查面板安全！")
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "发送失败："+err.Error())
+		writeError(w, http.StatusBadGateway, "验证码发送失败，请检查通知渠道")
 		return
 	}
-	vcodes.put("password", &verifyCode{code: code, expires: time.Now().Add(codeTTL)})
+	a.codes.put("password", &verifyCode{session: cookieValue(r, sessionCookie), code: code, expires: time.Now().Add(codeTTL)})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -250,29 +265,35 @@ func (a *API) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad request")
 		return
 	}
-	if len(body.NewPassword) < 8 {
-		writeError(w, http.StatusBadRequest, "新密码至少 8 位")
+	a.policyMu.Lock()
+	defer a.policyMu.Unlock()
+	if !a.sessions.valid(cookieValue(r, sessionCookie)) {
+		writeError(w, 401, "unauthorized")
+		return
+	}
+	if len(body.NewPassword) < 8 || len(body.NewPassword) > 72 {
+		writeError(w, http.StatusBadRequest, "新密码长度应为 8 至 72 字节")
 		return
 	}
 	if !a.checkPassword(body.OldPassword) {
 		writeError(w, http.StatusUnauthorized, "旧密码错误")
 		return
 	}
-	if _, ok := vcodes.check("password", strings.TrimSpace(body.Code)); !ok {
+	if _, ok := a.codes.check("password", cookieValue(r, sessionCookie), strings.TrimSpace(body.Code)); !ok {
 		writeError(w, http.StatusUnauthorized, "验证码错误或已过期")
 		return
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(body.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 		return
 	}
 	if err := a.deps.Store.SetSetting(settingPassHash, string(hash)); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 		return
 	}
 	// 改密后所有会话作废，强制重新登录。
-	a.sessions.revokeAll()
+	a.revokeAdmins()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -292,10 +313,10 @@ func (a *API) handleAccountCode(w http.ResponseWriter, r *http.Request) {
 		a.deps.Store.GetSetting(settingTGChat, ""),
 		"探针面板修改用户名验证", "验证码："+code+"\n10 分钟内有效。若非本人操作，请立即检查面板安全！")
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "发送失败："+err.Error())
+		writeError(w, http.StatusBadGateway, "验证码发送失败，请检查通知渠道")
 		return
 	}
-	vcodes.put("account", &verifyCode{code: code, expires: time.Now().Add(codeTTL)})
+	a.codes.put("account", &verifyCode{session: cookieValue(r, sessionCookie), code: code, expires: time.Now().Add(codeTTL)})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -318,6 +339,12 @@ func (a *API) handleAccountChange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad request")
 		return
 	}
+	a.policyMu.Lock()
+	defer a.policyMu.Unlock()
+	if !a.sessions.valid(cookieValue(r, sessionCookie)) {
+		writeError(w, 401, "unauthorized")
+		return
+	}
 	body.NewUsername = strings.TrimSpace(body.NewUsername)
 	if len(body.NewUsername) < 3 {
 		writeError(w, http.StatusBadRequest, "新用户名至少 3 个字符")
@@ -327,15 +354,15 @@ func (a *API) handleAccountChange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "密码错误")
 		return
 	}
-	if _, ok := vcodes.check("account", strings.TrimSpace(body.Code)); !ok {
+	if _, ok := a.codes.check("account", cookieValue(r, sessionCookie), strings.TrimSpace(body.Code)); !ok {
 		writeError(w, http.StatusUnauthorized, "验证码错误或已过期")
 		return
 	}
 	if err := a.deps.Store.SetSetting(settingAdminUser, body.NewUsername); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "操作失败，请检查面板存储或配置")
 		return
 	}
 	// 改用户名后所有会话作废，强制重新登录。
-	a.sessions.revokeAll()
+	a.revokeAdmins()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

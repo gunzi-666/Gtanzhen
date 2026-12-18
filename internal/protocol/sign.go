@@ -4,20 +4,25 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
+	"encoding/json"
 )
 
-// SignExec 为远程执行命令生成 HMAC-SHA256 签名。
-// 参与签名的字段：task_id、command(target)、nonce、ts。
-// 面板用每台机器的 secret 作为密钥签名，Agent 用同一 secret 校验。
-func SignExec(secret, taskID, command, nonce string, ts int64) string {
+// SignTask 签名覆盖除签名本身以外的完整任务，包含类型和超时。
+// 固定结构 JSON 保留字段边界，不会因为命令含换行而混淆参数。
+func SignTask(secret string, task TaskDispatch) string {
+	task.Sign = ""
+	data, err := json.Marshal(task)
+	if err != nil || secret == "" {
+		return ""
+	}
 	mac := hmac.New(sha256.New, []byte(secret))
-	fmt.Fprintf(mac, "%s\n%s\n%s\n%d", taskID, command, nonce, ts)
-	return hex.EncodeToString(mac.Sum(nil))
+	mac.Write([]byte("probe/task/v2\x00"))
+	mac.Write(data)
+	return "v2:" + hex.EncodeToString(mac.Sum(nil))
 }
 
-// VerifyExec 校验远程执行命令签名是否合法。
-func VerifyExec(secret, taskID, command, nonce string, ts int64, sign string) bool {
-	expected := SignExec(secret, taskID, command, nonce, ts)
-	return hmac.Equal([]byte(expected), []byte(sign))
+// VerifyTask 不回退到未绑定任务类型、超时的旧版签名。
+func VerifyTask(secret string, task TaskDispatch) bool {
+	expected := SignTask(secret, task)
+	return expected != "" && hmac.Equal([]byte(expected), []byte(task.Sign))
 }
