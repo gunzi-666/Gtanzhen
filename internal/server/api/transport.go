@@ -130,17 +130,20 @@ func (a *API) protectHTTP(next http.Handler) http.Handler {
 			}
 			a.warnInsecure()
 		}
-		if origins := r.Header.Values("Origin"); len(origins) > 0 {
+		if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+			writeError(w, http.StatusForbidden, "cross-site request denied")
+			return
+		}
+		// 浏览器自己判定的同源比对 Host 更可靠：反代改写 Host（宝塔反代到 IP 时的默认配置）
+		// 会让同源请求的 Origin 与 Host 对不上。该标记由浏览器设置，页面脚本无法伪造。
+		sameOrigin := r.Header.Get("Sec-Fetch-Site") == "same-origin"
+		if origins := r.Header.Values("Origin"); len(origins) > 0 && !sameOrigin {
 			u, err := url.Parse(origins[0])
 			schemeOK := u != nil && (u.Scheme == scheme || anyScheme && (u.Scheme == "http" || u.Scheme == "https"))
 			if err != nil || len(origins) != 1 || !schemeOK || !strings.EqualFold(u.Host, r.Host) || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 				writeError(w, http.StatusForbidden, "origin denied")
 				return
 			}
-		}
-		if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
-			writeError(w, http.StatusForbidden, "cross-site request denied")
-			return
 		}
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusNoContent)

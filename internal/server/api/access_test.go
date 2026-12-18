@@ -207,6 +207,35 @@ func TestOriginWithoutForwardedProto(t *testing.T) {
 	}
 }
 
+// 反代把 Host 改写成上游 IP 时（宝塔反代到 IP 的默认配置），同源请求的 Origin
+// 与 Host 必然不同，此时以浏览器的 Sec-Fetch-Site 为准；跨站标记仍然拦截。
+func TestOriginWithRewrittenHost(t *testing.T) {
+	a := testAccessAPI(t)
+	for _, c := range []struct {
+		site string
+		code int
+	}{
+		{"same-origin", 204},
+		{"cross-site", 403},
+		{"", 403},
+	} {
+		r := httptest.NewRequest("POST", "http://10.0.0.5:8008/api/example", nil)
+		r.RemoteAddr = "192.0.2.5:1234"
+		r.Header.Set("Origin", "https://panel.test")
+		r.Header.Set("Content-Type", "application/json")
+		if c.site != "" {
+			r.Header.Set("Sec-Fetch-Site", c.site)
+		}
+		w := httptest.NewRecorder()
+		a.protectHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(204)
+		})).ServeHTTP(w, r)
+		if w.Code != c.code {
+			t.Errorf("sec-fetch-site %q got %d", c.site, w.Code)
+		}
+	}
+}
+
 // 明文跨机访问默认放行（只记一次警告），开启强制 HTTPS 后才拒绝。
 func TestPlaintextPolicy(t *testing.T) {
 	a := testAccessAPI(t)
