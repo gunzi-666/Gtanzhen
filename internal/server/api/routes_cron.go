@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"probe/internal/server/cron"
 	"probe/internal/server/store"
 )
 
@@ -22,6 +23,21 @@ func (a *API) registerCronRoutes(mux *http.ServeMux) {
 	mux.Handle("/api/admin/exec", a.auth(http.HandlerFunc(a.handleExec)))
 }
 
+func readCronTask(w http.ResponseWriter, r *http.Request) (store.CronTask, bool) {
+	var c store.CronTask
+	if err := readJSON(r, &c); err != nil {
+		writeError(w, http.StatusBadRequest, "bad request")
+		return c, false
+	}
+	c.Schedule = strings.TrimSpace(c.Schedule)
+	c.ServerIDs = strings.ReplaceAll(c.ServerIDs, "，", ",")
+	if err := cron.ValidateTask(c); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return c, false
+	}
+	return c, true
+}
+
 func (a *API) handleCrons(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -32,9 +48,8 @@ func (a *API) handleCrons(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:
-		var c store.CronTask
-		if err := readJSON(r, &c); err != nil {
-			writeError(w, http.StatusBadRequest, "bad request")
+		c, ok := readCronTask(w, r)
+		if !ok {
 			return
 		}
 		id, err := a.deps.Store.CreateCronTask(c)
@@ -57,9 +72,8 @@ func (a *API) handleCronItem(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPut:
-		var c store.CronTask
-		if err := readJSON(r, &c); err != nil {
-			writeError(w, http.StatusBadRequest, "bad request")
+		c, ok := readCronTask(w, r)
+		if !ok {
 			return
 		}
 		c.ID = id
@@ -83,7 +97,8 @@ func (a *API) handleCronItem(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) handleTaskLogs(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	logs, err := a.deps.Store.ListTaskLogs(limit)
+	// 每条日志最多 64 KiB，避免一次请求加载全部输出。
+	logs, err := a.deps.Store.ListTaskLogs(min(limit, 100))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

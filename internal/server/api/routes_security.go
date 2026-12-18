@@ -186,11 +186,12 @@ func (a *API) handleTGBind(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "验证码错误或已过期")
 		return
 	}
-	if err := a.deps.Store.SetSetting(settingTGToken, vc.pendingToken); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	settings := map[string]string{settingTGToken: vc.pendingToken, settingTGChat: vc.pendingChat}
+	if !a.tgBound() {
+		// 旧版本解绑后可能遗留开启的提醒，不能自动转发给新绑定的会话。
+		settings[settingExpireEnabled] = "0"
 	}
-	if err := a.deps.Store.SetSetting(settingTGChat, vc.pendingChat); err != nil {
+	if err := a.deps.Store.SetSettings(settings); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -203,8 +204,12 @@ func (a *API) handleTGUnbind(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	_ = a.deps.Store.SetSetting(settingTGToken, "")
-	_ = a.deps.Store.SetSetting(settingTGChat, "")
+	if err := a.deps.Store.SetSettings(map[string]string{
+		settingTGToken: "", settingTGChat: "", settingExpireEnabled: "0",
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

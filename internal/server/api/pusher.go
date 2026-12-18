@@ -82,21 +82,28 @@ func (p *pusher) handle(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	c := &browserClient{ws: ws, send: make(chan []byte, 8)}
-	p.mu.Lock()
-	p.clients[c] = struct{}{}
-	p.mu.Unlock()
+	c := &browserClient{ws: ws, send: make(chan []byte, 1)}
+	ws.SetReadLimit(1024)
+	ws.SetReadDeadline(time.Now().Add(75 * time.Second))
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(75 * time.Second))
+	})
 
 	// 连接建立后立即推一帧。
 	if data, err := p.frame(); err == nil {
 		c.send <- data
 	}
 
+	p.mu.Lock()
+	p.clients[c] = struct{}{}
+	p.mu.Unlock()
 	go p.writeLoop(c)
 	p.readLoop(c)
 }
 
 func (p *pusher) writeLoop(c *browserClient) {
+	// 写失败时唤醒阻塞的读取，让 readLoop 移除客户端。
+	defer c.ws.Close()
 	ping := time.NewTicker(30 * time.Second)
 	defer ping.Stop()
 	for {

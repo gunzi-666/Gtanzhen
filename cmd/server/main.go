@@ -93,7 +93,13 @@ func main() {
 	// TG Bot 命令查询（/overview、/server）。
 	tgbot.Run(st, h)
 
-	deps := api.Deps{Hub: h, Store: st, Dispatcher: tm, Cron: cronRunner}
+	deps := api.Deps{
+		Hub: h, Store: st, Dispatcher: tm, Cron: cronRunner,
+		OnServerDeleted: func(id uint64) {
+			agg.ForgetServer(id)
+			engine.ForgetServer(id)
+		},
+	}
 	a := api.New(deps, *adminUser, *adminPass)
 
 	handler := a.Routes(web.Dist())

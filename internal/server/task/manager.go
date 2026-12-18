@@ -19,13 +19,18 @@ type Dispatcher interface {
 // SecretFunc 返回某服务器的 secret（用于命令签名）。
 type SecretFunc func(serverID uint64) (string, error)
 
+type pendingTask struct {
+	serverID uint64
+	result   chan protocol.TaskResult
+}
+
 // Manager 管理待回报的任务。
 type Manager struct {
 	dispatcher Dispatcher
 	secretOf   SecretFunc
 
 	mu      sync.Mutex
-	pending map[string]chan protocol.TaskResult
+	pending map[string]pendingTask
 }
 
 // NewManager 创建任务管理器。
@@ -33,24 +38,21 @@ func NewManager(d Dispatcher, secretOf SecretFunc) *Manager {
 	return &Manager{
 		dispatcher: d,
 		secretOf:   secretOf,
-		pending:    make(map[string]chan protocol.TaskResult),
+		pending:    make(map[string]pendingTask),
 	}
 }
 
 // OnResult 是注册到 hub 的任务结果回调。
 func (m *Manager) OnResult(serverID uint64, res protocol.TaskResult) {
 	m.mu.Lock()
-	ch, ok := m.pending[res.TaskID]
-	if ok {
-		delete(m.pending, res.TaskID)
+	task, ok := m.pending[res.TaskID]
+	if !ok || task.serverID != serverID {
+		m.mu.Unlock()
+		return
 	}
+	delete(m.pending, res.TaskID)
 	m.mu.Unlock()
-	if ok {
-		select {
-		case ch <- res:
-		default:
-		}
-	}
+	task.result <- res // 每个任务只有一个发送者，且通道有一个缓冲位。
 }
 
 var (
@@ -144,7 +146,7 @@ func (m *Manager) Upgrade(serverID uint64, url string, timeout int) (string, err
 func (m *Manager) dispatchAndWait(serverID uint64, task protocol.TaskDispatch, timeout int) (protocol.TaskResult, error) {
 	ch := make(chan protocol.TaskResult, 1)
 	m.mu.Lock()
-	m.pending[task.TaskID] = ch
+	m.pending[task.TaskID] = pendingTask{serverID: serverID, result: ch}
 	m.mu.Unlock()
 
 	if !m.dispatcher.Dispatch(serverID, task) {

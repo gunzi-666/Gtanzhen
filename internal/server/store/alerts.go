@@ -29,13 +29,16 @@ func (r *AlertRule) Matches(serverID uint64) bool {
 		return true
 	}
 	target := strconv.FormatUint(serverID, 10)
-	for _, part := range strings.Split(r.ServerIDs, ",") {
+	for part := range strings.SplitSeq(r.ServerIDs, ",") {
 		if strings.TrimSpace(part) == target {
 			return true
 		}
 	}
 	return false
 }
+
+// AlertRulesRevision 标识进程内的规则变更，供告警引擎按需刷新。
+func (s *Store) AlertRulesRevision() uint64 { return s.alertRulesRevision.Load() }
 
 // ListAlertRules 返回全部规则。
 func (s *Store) ListAlertRules() ([]AlertRule, error) {
@@ -68,6 +71,7 @@ func (s *Store) CreateAlertRule(r AlertRule) (uint64, error) {
 		return 0, err
 	}
 	id, _ := res.LastInsertId()
+	s.alertRulesRevision.Add(1)
 	return uint64(id), nil
 }
 
@@ -80,7 +84,11 @@ func (s *Store) UpdateAlertRule(r AlertRule) error {
 	if err != nil {
 		return err
 	}
-	return affected(res)
+	if err := affected(res); err != nil {
+		return err
+	}
+	s.alertRulesRevision.Add(1)
+	return nil
 }
 
 // DeleteAlertRule 删除规则。
@@ -89,7 +97,11 @@ func (s *Store) DeleteAlertRule(id uint64) error {
 	if err != nil {
 		return err
 	}
-	return affected(res)
+	if err := affected(res); err != nil {
+		return err
+	}
+	s.alertRulesRevision.Add(1)
+	return nil
 }
 
 // AlertEvent 告警事件记录。

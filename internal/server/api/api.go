@@ -13,8 +13,9 @@ type Deps struct {
 	Hub   *hub.Hub
 	Store *store.Store
 
-	Dispatcher CommandDispatcher
-	Cron       CronReloader
+	Dispatcher      CommandDispatcher
+	Cron            CronReloader
+	OnServerDeleted func(id uint64)
 }
 
 // CommandDispatcher 抽象“向某台服务器下发一次性命令并等待结果”的能力。
@@ -67,11 +68,7 @@ func (a *API) Routes(static http.FileSystem) http.Handler {
 	mux.HandleFunc("/api/logout", a.handleLogout)
 	mux.HandleFunc("/api/me", a.handleMe)
 
-	// 管理接口（需登录）。
-	mux.Handle("/api/admin/servers", a.auth(http.HandlerFunc(a.handleServers)))
-	mux.Handle("/api/admin/servers/", a.auth(http.HandlerFunc(a.handleServerItem)))
-	mux.Handle("/api/admin/agent-latest", a.auth(http.HandlerFunc(a.handleAgentLatest)))
-
+	a.registerServerRoutes(mux)
 	a.registerAlertRoutes(mux)
 	a.registerMonitorRoutes(mux)
 	a.registerCronRoutes(mux)

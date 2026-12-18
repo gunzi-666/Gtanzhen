@@ -77,7 +77,7 @@ func (a *API) handleAlertItem(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) handleAlertEvents(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	events, err := a.deps.Store.ListAlertEvents(limit)
+	events, err := a.deps.Store.ListAlertEvents(min(limit, 1000))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

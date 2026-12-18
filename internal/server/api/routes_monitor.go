@@ -23,34 +23,12 @@ func (a *API) handlePublicMonitors(w http.ResponseWriter, r *http.Request) {
 	if !a.requireStatusAccess(w, r) {
 		return
 	}
-	monitors, err := a.deps.Store.ListMonitors()
+	monitors, err := a.deps.Store.PublicMonitors()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	type item struct {
-		store.Monitor
-		LastSuccess bool    `json:"last_success"`
-		LastDelay   float64 `json:"last_delay"`
-		LastMessage string  `json:"last_message"`
-		HasResult   bool    `json:"has_result"`
-	}
-	out := make([]item, 0, len(monitors))
-	for _, m := range monitors {
-		if !m.Enabled {
-			continue
-		}
-		it := item{Monitor: m}
-		if results, _ := a.deps.Store.MonitorResults(m.ID, 1); len(results) > 0 {
-			last := results[len(results)-1]
-			it.LastSuccess = last.Success
-			it.LastDelay = last.Delay
-			it.LastMessage = last.Message
-			it.HasResult = true
-		}
-		out = append(out, it)
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, monitors)
 }
 
 // handleMonitorResults 返回单个监控项的历史结果。
@@ -64,7 +42,7 @@ func (a *API) handleMonitorResults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	results, err := a.deps.Store.MonitorResults(id, limit)
+	results, err := a.deps.Store.MonitorResults(id, min(limit, 2000))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

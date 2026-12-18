@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -11,20 +12,23 @@ import (
 
 // Server 是一台被监控服务器的登记信息。
 type Server struct {
-	ID        uint64   `json:"id"`
-	Name      string   `json:"name"`
-	Secret    string   `json:"secret"`
-	SortOrder int      `json:"sort_order"`
-	Hidden    bool     `json:"hidden"`
-	Note      string   `json:"note"`
-	ExpiresAt int64    `json:"expires_at"` // 到期时间（unix 秒），0 表示未设置
-	Tags      []string `json:"tags"`       // 个性标签，DB 内以逗号分隔存储
-	Group     string   `json:"group"`      // 分组名，空表示未分组（DB 列名 grp，避开保留字）
-	LastIP    string   `json:"last_ip"`    // Agent 最近一次接入的来源 IP（仅管理后台可见）
-	LastIPv4  string   `json:"last_ipv4"`  // Agent 自测的公网 IPv4
-	LastIPv6  string   `json:"last_ipv6"`  // Agent 自测的公网 IPv6
-	ResetDay  int      `json:"reset_day"`  // 流量重置日（1-28），默认 1 号
-	CreatedAt int64    `json:"created_at"`
+	ID            uint64   `json:"id"`
+	Name          string   `json:"name"`
+	Secret        string   `json:"secret"`
+	SortOrder     int      `json:"sort_order"`
+	Hidden        bool     `json:"hidden"`
+	Note          string   `json:"note"`
+	ExpiresAt     int64    `json:"expires_at"` // 到期时间（unix 秒），0 表示未设置
+	Tags          []string `json:"tags"`       // 个性标签，DB 内以逗号分隔存储
+	Group         string   `json:"group"`      // 分组名，空表示未分组（DB 列名 grp，避开保留字）
+	LastIP        string   `json:"last_ip"`    // Agent 最近一次接入的来源 IP（仅管理后台可见）
+	LastIPv4      string   `json:"last_ipv4"`  // Agent 自测的公网 IPv4
+	LastIPv6      string   `json:"last_ipv6"`  // Agent 自测的公网 IPv6
+	ResetDay      int      `json:"reset_day"`  // 流量重置日（1-28），默认 1 号
+	CreatedAt     int64    `json:"created_at"`
+	TrafficIn     uint64   `json:"-"`
+	TrafficOut    uint64   `json:"-"`
+	TrafficPeriod string   `json:"-"`
 }
 
 // ClampResetDay 把流量重置日规整到 1-28。
@@ -85,21 +89,24 @@ func (s *Store) MarkOnline(id uint64) (first bool, err error) {
 	return last == 0, nil
 }
 
-// SaveLastIP 记录 Agent 最近一次接入的来源 IP。
+// SaveLastIP 来源变化可能是同一密钥换机，旧机自测地址不能跨来源沿用。
 func (s *Store) SaveLastIP(id uint64, ip string) error {
-	_, err := s.db.Exec(`UPDATE servers SET last_ip=? WHERE id=?`, ip, id)
+	_, err := s.db.Exec(`UPDATE servers SET last_ip=?1,last_ipv4='',last_ipv6=''
+		WHERE id=?2 AND last_ip<>?1`, ip, id)
 	return err
 }
 
-// SaveHostIPs 记录 Agent 自测的公网 IPv4/IPv6，空串不覆盖已有值
-// （某次探测失败不应清掉之前记录的地址）。
+// SaveHostIPs 同一来源下，若某个已知地址明确变化，另一侧也不能沿用旧值。
+// 否则保留暂时未测出的地址，供离线时查看。
 func (s *Store) SaveHostIPs(id uint64, ipv4, ipv6 string) error {
 	_, err := s.db.Exec(
 		`UPDATE servers SET
-			last_ipv4 = CASE WHEN ?<>'' THEN ? ELSE last_ipv4 END,
-			last_ipv6 = CASE WHEN ?<>'' THEN ? ELSE last_ipv6 END
-		WHERE id=?`,
-		ipv4, ipv4, ipv6, ipv6, id,
+			last_ipv4 = CASE WHEN ?1<>'' THEN ?1
+				WHEN ?2<>'' AND last_ipv6<>'' AND last_ipv6<>?2 THEN '' ELSE last_ipv4 END,
+			last_ipv6 = CASE WHEN ?2<>'' THEN ?2
+				WHEN ?1<>'' AND last_ipv4<>'' AND last_ipv4<>?1 THEN '' ELSE last_ipv6 END
+		WHERE id=?3`,
+		ipv4, ipv6, id,
 	)
 	return err
 }
@@ -113,16 +120,23 @@ func genSecret() string {
 
 // CreateServer 新增一台服务器，自动生成 secret。
 func (s *Store) CreateServer(name, note string) (*Server, error) {
+	return s.CreateServerInGroup(name, note, "")
+}
+
+// CreateServerInGroup 在创建时一并保存分组，避免先创建再更新导致部分写入。
+func (s *Store) CreateServerInGroup(name, note, group string) (*Server, error) {
 	srv := &Server{
 		Name:      name,
 		Secret:    genSecret(),
 		Note:      note,
+		Group:     strings.TrimSpace(group),
 		Tags:      []string{},
+		ResetDay:  1,
 		CreatedAt: time.Now().Unix(),
 	}
 	res, err := s.db.Exec(
-		`INSERT INTO servers(name, secret, note, created_at) VALUES(?,?,?,?)`,
-		srv.Name, srv.Secret, srv.Note, srv.CreatedAt,
+		`INSERT INTO servers(name, secret, note, grp, created_at) VALUES(?,?,?,?,?)`,
+		srv.Name, srv.Secret, srv.Note, srv.Group, srv.CreatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -132,9 +146,56 @@ func (s *Store) CreateServer(name, note string) (*Server, error) {
 	return srv, nil
 }
 
+// MoveServersToGroup 按服务器 ID 或整个来源分组移动，只更新 grp。目标留空表示移至未分组。
+func (s *Store) MoveServersToGroup(ids []uint64, source, target string) (int64, error) {
+	source, target = strings.TrimSpace(source), strings.TrimSpace(target)
+	if (len(ids) == 0) == (source == "") {
+		return 0, errors.New("请指定服务器列表或来源分组，二者只能选一个")
+	}
+	selector, arg := "grp=?", source
+	if len(ids) > 0 {
+		// 只绑定一个数组参数，不受大批量选择时 SQL 占位符数量的限制。
+		data, err := json.Marshal(ids)
+		if err != nil {
+			return 0, err
+		}
+		selector, arg = "id IN (SELECT value FROM json_each(?))", string(data)
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM servers WHERE "+selector, arg).Scan(&count); err != nil {
+		return 0, err
+	}
+	if count == 0 || (len(ids) > 0 && count != len(ids)) {
+		return 0, ErrNotFound
+	}
+	res, err := tx.Exec("UPDATE servers SET grp=? WHERE grp<>? AND "+selector, target, target, arg)
+	if err != nil {
+		return 0, err
+	}
+	updated, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return updated, nil
+}
+
 // ListServers 返回所有服务器（按 sort_order, id）。
 func (s *Store) ListServers() ([]Server, error) {
-	rows, err := s.db.Query(`SELECT id,name,secret,sort_order,hidden,note,expires_at,tags,grp,last_ip,last_ipv4,last_ipv6,reset_day,created_at FROM servers ORDER BY sort_order, id`)
+	now := time.Now()
+	day, prev, cur := periodArgs(now)
+	rows, err := s.db.Query(`SELECT id,name,secret,sort_order,hidden,note,expires_at,tags,grp,last_ip,last_ipv4,last_ipv6,reset_day,created_at,
+		COALESCE(t.in_bytes,0), COALESCE(t.out_bytes,0)
+		FROM servers LEFT JOIN traffic_monthly t ON t.server_id=servers.id AND t.year_month=`+currentPeriodSQL+`
+		ORDER BY sort_order, id`, day, prev, cur)
 	if err != nil {
 		return nil, err
 	}
@@ -144,9 +205,10 @@ func (s *Store) ListServers() ([]Server, error) {
 		var srv Server
 		var hidden int
 		var tags string
-		if err := rows.Scan(&srv.ID, &srv.Name, &srv.Secret, &srv.SortOrder, &hidden, &srv.Note, &srv.ExpiresAt, &tags, &srv.Group, &srv.LastIP, &srv.LastIPv4, &srv.LastIPv6, &srv.ResetDay, &srv.CreatedAt); err != nil {
+		if err := rows.Scan(&srv.ID, &srv.Name, &srv.Secret, &srv.SortOrder, &hidden, &srv.Note, &srv.ExpiresAt, &tags, &srv.Group, &srv.LastIP, &srv.LastIPv4, &srv.LastIPv6, &srv.ResetDay, &srv.CreatedAt, &srv.TrafficIn, &srv.TrafficOut); err != nil {
 			return nil, err
 		}
+		srv.TrafficPeriod = TrafficPeriodKey(now, srv.ResetDay)
 		srv.Hidden = hidden == 1
 		srv.Tags = splitTags(tags)
 		out = append(out, srv)

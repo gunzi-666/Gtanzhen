@@ -36,6 +36,42 @@ func (s *Store) ListMonitors() ([]Monitor, error) {
 	return out, rows.Err()
 }
 
+// MonitorStatus 为状态页附带最近一次探测的结果。
+type MonitorStatus struct {
+	Monitor
+	LastSuccess bool    `json:"last_success"`
+	LastDelay   float64 `json:"last_delay"`
+	LastMessage string  `json:"last_message"`
+	HasResult   bool    `json:"has_result"`
+}
+
+// PublicMonitors 利用 (monitor_id, ts) 主键查找最新一条，避免每个监控项单独查库。
+func (s *Store) PublicMonitors() ([]MonitorStatus, error) {
+	rows, err := s.db.Query(`
+		SELECT m.id,m.name,m.type,m.target,m.server_id,m.interval,m.created_at,
+		       COALESCE(r.success,0),COALESCE(r.delay,0),COALESCE(r.message,''),r.ts IS NOT NULL
+		FROM monitors m
+		LEFT JOIN monitor_results r ON r.monitor_id=m.id AND r.ts=(
+			SELECT MAX(ts) FROM monitor_results WHERE monitor_id=m.id
+		)
+		WHERE m.enabled=1 ORDER BY m.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MonitorStatus{}
+	for rows.Next() {
+		var m MonitorStatus
+		m.Enabled = true
+		if err := rows.Scan(&m.ID, &m.Name, &m.Type, &m.Target, &m.ServerID, &m.Interval, &m.CreatedAt,
+			&m.LastSuccess, &m.LastDelay, &m.LastMessage, &m.HasResult); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // CreateMonitor 新增监控项。
 func (s *Store) CreateMonitor(m Monitor) (uint64, error) {
 	if m.Interval <= 0 {
@@ -92,11 +128,12 @@ type MonitorResult struct {
 	Message   string  `json:"message"`
 }
 
-// AddMonitorResult 写入一次探测结果。
+// AddMonitorResult 写入一次探测结果，丢弃探测过程中已经删除的监控项的结果。
 func (s *Store) AddMonitorResult(r MonitorResult) error {
 	_, err := s.db.Exec(
-		`INSERT OR REPLACE INTO monitor_results(monitor_id,ts,success,delay,message) VALUES(?,?,?,?,?)`,
-		r.MonitorID, r.Ts, boolInt(r.Success), r.Delay, r.Message,
+		`INSERT OR REPLACE INTO monitor_results(monitor_id,ts,success,delay,message)
+		 SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM monitors WHERE id=?)`,
+		r.MonitorID, r.Ts, boolInt(r.Success), r.Delay, r.Message, r.MonitorID,
 	)
 	return err
 }

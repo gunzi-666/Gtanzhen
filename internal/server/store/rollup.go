@@ -7,42 +7,54 @@ import (
 
 // 数据保留策略。
 const (
-	minuteRetention = 7 * 24 * time.Hour       // 分钟级保留 7 天
-	hourRetention   = 365 * 24 * time.Hour     // 小时级保留 12 个月
+	minuteRetention = 7 * 24 * time.Hour   // 分钟级保留 7 天
+	hourRetention   = 365 * 24 * time.Hour // 小时级保留 12 个月
 )
 
 // RollupWorker 周期性地把分钟数据聚合为小时，并清理过期数据。
 // agg 用于在聚合前先落盘内存中的分钟桶。
 func (s *Store) RollupWorker(agg *Aggregator) {
-	ticker := time.NewTicker(5 * time.Minute)
 	go func() {
-		// 启动时先跑一次。
-		s.rollupHours()
-		s.cleanup()
-		for range ticker.C {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		var rolledUntil int64
+		for {
+			end := time.Now().Truncate(time.Hour).Unix()
 			if agg != nil {
 				agg.FlushAll()
 			}
-			s.rollupHours()
+			// 每个整点只聚合一次，失败后下一轮重试。
+			if end != rolledUntil {
+				if err := s.rollupHours(rolledUntil, end); err != nil {
+					log.Printf("rollup hours: %v", err)
+				} else {
+					rolledUntil = end
+				}
+			}
 			s.cleanup()
+			<-ticker.C
 		}
 	}()
 }
 
-// rollupHours 把已完结的整点分钟数据聚合到 metrics_hour。
-func (s *Store) rollupHours() {
-	// 聚合上一个已结束的小时，避免聚合进行中的小时。
-	hourStart := time.Now().Truncate(time.Hour).Add(-time.Hour).Unix()
-	hourEnd := hourStart + 3600
-	_, err := s.db.Exec(
-		`INSERT OR REPLACE INTO metrics_hour(server_id,ts,cpu_avg,cpu_max,mem_used,disk_used,net_in,net_out,load1)
-		 SELECT server_id, ?, AVG(cpu_avg), MAX(cpu_max), AVG(mem_used), AVG(disk_used), AVG(net_in), AVG(net_out), AVG(load1)
-		 FROM metrics_minute WHERE ts>=? AND ts<? GROUP BY server_id`,
-		hourStart, hourStart, hourEnd,
-	)
-	if err != nil {
-		log.Printf("rollup hours: %v", err)
+// rollupHours 按小时分组。面板重启时从上次完成的小时接续，补齐停机前漏掉的整点。
+func (s *Store) rollupHours(start, end int64) error {
+	if start == 0 || start > end {
+		if err := s.db.QueryRow(`SELECT COALESCE(MAX(ts)+3600,0) FROM metrics_hour WHERE ts<?`, end).Scan(&start); err != nil {
+			return err
+		}
 	}
+	if start >= end {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`INSERT OR REPLACE INTO metrics_hour(server_id,ts,cpu_avg,cpu_max,mem_used,disk_used,net_in,net_out,load1,tcp_conn_count,udp_conn_count)
+		 SELECT server_id, ts/3600*3600, AVG(cpu_avg), MAX(cpu_max), AVG(mem_used), AVG(disk_used), AVG(net_in), AVG(net_out), AVG(load1),
+		        AVG(tcp_conn_count), AVG(udp_conn_count)
+		 FROM metrics_minute WHERE ts>=? AND ts<? GROUP BY server_id, ts/3600`,
+		start, end,
+	)
+	return err
 }
 
 // cleanup 删除超过保留期的历史数据。

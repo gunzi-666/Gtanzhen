@@ -187,11 +187,9 @@ func overview(st *store.Store, h *hub.Hub) string {
 		netIn, netOut       uint64 // 实时速率总和 B/s
 		trafIn, trafOut     uint64 // 本月流量总和
 	)
-	now := time.Now()
 	for _, s := range servers {
-		in, out := st.TrafficMonth(s.ID, store.TrafficPeriodKey(now, s.ResetDay))
-		trafIn += in
-		trafOut += out
+		trafIn += s.TrafficIn
+		trafOut += s.TrafficOut
 
 		stt, ok := states[s.ID]
 		if !ok || !stt.Online {

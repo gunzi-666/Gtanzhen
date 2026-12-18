@@ -40,7 +40,7 @@ func (a *API) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"github_repo":             a.deps.Store.GetSetting(settingRepo, ""),
 			"public_ws_url":           a.deps.Store.GetSetting(settingPublicURL, ""),
 			"agent_name":              a.deps.Store.GetSetting(settingAgentName, ""),
-			"expire_notify_enabled":   a.deps.Store.GetSetting(settingExpireEnabled, "0") == "1",
+			"expire_notify_enabled":   a.deps.Store.GetSetting(settingExpireEnabled, "0") == "1" && a.tgBound(),
 			"expire_notify_time":      a.deps.Store.GetSetting(settingExpireTime, "09:00"),
 			"status_password_enabled": a.deps.Store.GetSetting(settingStatusPwEnabled, "0") == "1",
 			"status_password_set":     a.deps.Store.GetSetting(settingStatusPwHash, "") != "",
@@ -75,6 +75,7 @@ func (a *API) handleSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// 状态页密码：有新密码则更新哈希；开启时必须已有密码。
+		var passwordHash string
 		if body.StatusPassword != "" {
 			if len(body.StatusPassword) < 4 {
 				writeError(w, http.StatusBadRequest, "状态页密码至少 4 位")
@@ -85,12 +86,9 @@ func (a *API) handleSettings(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			if err := a.deps.Store.SetSetting(settingStatusPwHash, string(hash)); err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
+			passwordHash = string(hash)
 		}
-		if body.StatusPasswordEnabled && a.deps.Store.GetSetting(settingStatusPwHash, "") == "" {
+		if body.StatusPasswordEnabled && passwordHash == "" && a.deps.Store.GetSetting(settingStatusPwHash, "") == "" {
 			writeError(w, http.StatusBadRequest, "请先设置状态页访问密码再开启")
 			return
 		}
@@ -110,11 +108,12 @@ func (a *API) handleSettings(w http.ResponseWriter, r *http.Request) {
 			settingSiteName:        body.SiteName,
 			settingStatusBG:        body.StatusBackground,
 		}
-		for k, v := range pairs {
-			if err := a.deps.Store.SetSetting(k, v); err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
+		if passwordHash != "" {
+			pairs[settingStatusPwHash] = passwordHash
+		}
+		if err := a.deps.Store.SetSettings(pairs); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	default:

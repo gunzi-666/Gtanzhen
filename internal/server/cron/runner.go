@@ -2,6 +2,7 @@
 package cron
 
 import (
+	"errors"
 	"log"
 	"strconv"
 	"strings"
@@ -42,14 +43,14 @@ func (r *Runner) Start() {
 // Reload 重新从数据库加载所有启用的计划任务。
 // 增删改计划任务后由 API 调用以即时生效。
 func (r *Runner) Reload() {
+	// 查询也要串行，避免并发保存时旧快照最后生效。
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	tasks, err := r.store.ListCronTasks()
 	if err != nil {
 		log.Printf("[cron] list tasks: %v", err)
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	for _, id := range r.byJob {
 		r.cron.Remove(id)
 	}
@@ -59,14 +60,40 @@ func (r *Runner) Reload() {
 		if !t.Enabled {
 			continue
 		}
-		ct := t // 捕获副本
-		id, err := r.cron.AddFunc(ct.Schedule, func() { r.run(ct) })
+		schedule, err := parseSchedule(t.Schedule)
 		if err != nil {
-			log.Printf("[cron] invalid schedule for task %d (%q): %v", ct.ID, ct.Schedule, err)
+			log.Printf("[cron] invalid schedule for task %d (%q): %v", t.ID, t.Schedule, err)
 			continue
 		}
-		r.byJob[ct.ID] = id
+		r.byJob[t.ID] = r.cron.Schedule(schedule, robfig.FuncJob(func() { r.run(t) }))
 	}
+}
+
+// 保存与重载共用调度器的标准解析器。旧库里只有时区前缀的表达式
+// 在 robfig/cron v3.0.1 会因找不到空格而越界，需先拒绝。
+func parseSchedule(spec string) (robfig.Schedule, error) {
+	spec = strings.TrimSpace(spec)
+	if (strings.HasPrefix(spec, "TZ=") || strings.HasPrefix(spec, "CRON_TZ=")) && !strings.Contains(spec, " ") {
+		return nil, errors.New("时区后缺少 cron 表达式")
+	}
+	return robfig.ParseStandard(spec)
+}
+
+// ValidateTask 校验配置格式。目标服务器可以暂时离线。
+func ValidateTask(t store.CronTask) error {
+	if strings.TrimSpace(t.Name) == "" || strings.TrimSpace(t.Command) == "" {
+		return errors.New("请填写任务名称和命令")
+	}
+	if _, err := parseSchedule(t.Schedule); err != nil {
+		return errors.New("cron 表达式无效，请检查调度时间")
+	}
+	for part := range strings.SplitSeq(t.ServerIDs, ",") {
+		id, err := strconv.ParseUint(strings.TrimSpace(part), 10, 63)
+		if err != nil || id == 0 {
+			return errors.New("请填写有效的目标服务器 ID，多个 ID 用逗号分隔")
+		}
+	}
+	return nil
 }
 
 // run 在任务的所有目标服务器上执行命令并记录日志。
@@ -93,8 +120,10 @@ func (r *Runner) run(t store.CronTask) {
 
 func parseIDs(s string) []uint64 {
 	var out []uint64
-	for _, part := range strings.Split(s, ",") {
-		if id, err := strconv.ParseUint(strings.TrimSpace(part), 10, 64); err == nil {
+	seen := make(map[uint64]bool)
+	for part := range strings.SplitSeq(s, ",") {
+		if id, err := strconv.ParseUint(strings.TrimSpace(part), 10, 64); err == nil && id != 0 && !seen[id] {
+			seen[id] = true
 			out = append(out, id)
 		}
 	}

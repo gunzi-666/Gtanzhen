@@ -19,33 +19,75 @@ type ruleState struct {
 	triggered bool      // 是否处于已触发状态
 }
 
+type activeRule struct {
+	store.AlertRule
+	states map[uint64]ruleState // 仅保留条件持续成立的服务器，由 Engine.mu 保护
+}
+
 // Engine 是告警引擎。
 type Engine struct {
 	store *store.Store
 	hub   *hub.Hub
 
-	mu     sync.Mutex
-	states map[string]*ruleState // key: ruleID:serverID
+	mu       sync.Mutex
+	revision uint64
+	rules    []*activeRule
 }
 
 // NewEngine 创建告警引擎。
 func NewEngine(s *store.Store, h *hub.Hub) *Engine {
-	return &Engine{store: s, hub: h, states: make(map[string]*ruleState)}
+	return &Engine{store: s, hub: h}
 }
 
-func key(ruleID, serverID uint64) string {
-	return fmt.Sprintf("%d:%d", ruleID, serverID)
+// 规则只在首次使用或配置变更后查询一次。刷新时仅复用未修改规则的告警状态。
+func (e *Engine) activeRules() []*activeRule {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rev := e.store.AlertRulesRevision()
+	if e.rules != nil && rev == e.revision {
+		return e.rules
+	}
+	rules, err := e.store.ListAlertRules()
+	if err != nil {
+		return nil // 查询失败不缓存，下次上报重试
+	}
+	prev := make(map[uint64]*activeRule, len(e.rules))
+	for _, r := range e.rules {
+		prev[r.ID] = r
+	}
+	active := make([]*activeRule, 0, len(rules))
+	for _, rule := range rules {
+		if !rule.Enabled {
+			continue
+		}
+		r := prev[rule.ID]
+		if r == nil || r.AlertRule != rule {
+			r = &activeRule{AlertRule: rule, states: make(map[uint64]ruleState)}
+		}
+		active = append(active, r)
+	}
+	e.rules, e.revision = active, rev
+	return active
+}
+
+// ForgetServer 在删除服务器后释放它的告警状态。
+func (e *Engine) ForgetServer(serverID uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, r := range e.rules {
+		delete(r.states, serverID)
+	}
 }
 
 // OnMetrics 每次收到某服务器指标时评估其相关规则。
 func (e *Engine) OnMetrics(serverID uint64, m protocol.Metrics) {
-	rules, err := e.store.ListAlertRules()
-	if err != nil {
+	rules := e.activeRules()
+	if len(rules) == 0 {
 		return
 	}
 	st, _ := e.hub.StateOf(serverID)
 	for _, r := range rules {
-		if !r.Enabled || r.Metric == "offline" || r.Metric == "online" || !r.Matches(serverID) {
+		if r.Metric == "offline" || r.Metric == "online" || !r.Matches(serverID) {
 			continue
 		}
 		value, ok := metricValue(r.Metric, m, st.Host)
@@ -58,29 +100,30 @@ func (e *Engine) OnMetrics(serverID uint64, m protocol.Metrics) {
 
 // OnOffline 服务器转离线时评估 offline 规则。
 func (e *Engine) OnOffline(serverID uint64) {
-	rules, err := e.store.ListAlertRules()
-	if err != nil {
-		return
+	rules := e.activeRules()
+	// 离线时间不能计入持续超限的窗口。已触发的告警仍等待指标恢复。
+	e.mu.Lock()
+	for _, r := range rules {
+		if !r.states[serverID].triggered {
+			delete(r.states, serverID)
+		}
 	}
+	e.mu.Unlock()
 	st, _ := e.hub.StateOf(serverID)
 	for _, r := range rules {
-		if !r.Enabled || r.Metric != "offline" || !r.Matches(serverID) {
+		if r.Metric != "offline" || !r.Matches(serverID) {
 			continue
 		}
 		msg := fmt.Sprintf("服务器 %s 已离线", nameOr(st.Name, serverID))
-		e.fire(r, serverID, "triggered", msg)
+		e.fire(r.AlertRule, serverID, "triggered", msg)
 	}
 }
 
 // OnOnline 服务器上线时评估 online 规则。first 表示该机首次上线。
 func (e *Engine) OnOnline(serverID uint64, first bool) {
-	rules, err := e.store.ListAlertRules()
-	if err != nil {
-		return
-	}
 	st, _ := e.hub.StateOf(serverID)
-	for _, r := range rules {
-		if !r.Enabled || r.Metric != "online" || !r.Matches(serverID) {
+	for _, r := range e.activeRules() {
+		if r.Metric != "online" || !r.Matches(serverID) {
 			continue
 		}
 		verb := "已上线"
@@ -88,46 +131,39 @@ func (e *Engine) OnOnline(serverID uint64, first bool) {
 			verb = "首次上线"
 		}
 		msg := fmt.Sprintf("服务器 %s %s", nameOr(st.Name, serverID), verb)
-		e.fire(r, serverID, "resolved", msg)
+		e.fire(r.AlertRule, serverID, "resolved", msg)
 	}
 }
 
 // evaluate 推进单条规则的状态机。
-func (e *Engine) evaluate(r store.AlertRule, serverID uint64, name string, condMet bool, value float64) {
-	k := key(r.ID, serverID)
+func (e *Engine) evaluate(r *activeRule, serverID uint64, name string, condMet bool, value float64) {
 	e.mu.Lock()
-	s, ok := e.states[k]
-	if !ok {
-		s = &ruleState{}
-		e.states[k] = s
+	s := r.states[serverID]
+	if !condMet {
+		delete(r.states, serverID)
+		e.mu.Unlock()
+		if s.triggered {
+			msg := fmt.Sprintf("服务器 %s 的 %s 已恢复（当前 %.1f）", nameOr(name, serverID), metricLabel(r.Metric), value)
+			e.fire(r.AlertRule, serverID, "resolved", msg)
+		}
+		return
+	}
+	if s.triggered {
+		e.mu.Unlock()
+		return
 	}
 	now := time.Now()
-
-	if condMet {
-		if s.condSince.IsZero() {
-			s.condSince = now
-		}
-		held := now.Sub(s.condSince)
-		if !s.triggered && held >= time.Duration(r.Duration)*time.Second {
-			s.triggered = true
-			e.mu.Unlock()
-			msg := fmt.Sprintf("服务器 %s 的 %s 达到 %.1f（阈值 %s %.1f，持续 %d 秒）",
-				nameOr(name, serverID), metricLabel(r.Metric), value, r.Operator, r.Threshold, r.Duration)
-			e.fire(r, serverID, "triggered", msg)
-			return
-		}
-	} else {
-		wasTriggered := s.triggered
-		s.condSince = time.Time{}
-		s.triggered = false
-		if wasTriggered {
-			e.mu.Unlock()
-			msg := fmt.Sprintf("服务器 %s 的 %s 已恢复（当前 %.1f）", nameOr(name, serverID), metricLabel(r.Metric), value)
-			e.fire(r, serverID, "resolved", msg)
-			return
-		}
+	if s.condSince.IsZero() {
+		s.condSince = now
 	}
+	s.triggered = now.Sub(s.condSince) >= time.Duration(r.Duration)*time.Second
+	r.states[serverID] = s
 	e.mu.Unlock()
+	if s.triggered {
+		msg := fmt.Sprintf("服务器 %s 的 %s 达到 %.1f（阈值 %s %.1f，持续 %d 秒）",
+			nameOr(name, serverID), metricLabel(r.Metric), value, r.Operator, r.Threshold, r.Duration)
+		e.fire(r.AlertRule, serverID, "triggered", msg)
+	}
 }
 
 // fire 记录事件并按需发送通知。

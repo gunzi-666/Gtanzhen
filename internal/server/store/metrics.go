@@ -1,6 +1,7 @@
 package store
 
 import (
+	"log"
 	"sync"
 	"time"
 
@@ -18,6 +19,8 @@ type minuteBucket struct {
 	netIn    uint64
 	netOut   uint64
 	load1Sum float64
+	tcpSum   float64
+	udpSum   float64
 }
 
 // Aggregator 把高频原始指标聚合为分钟级并落库，同时维护月流量。
@@ -56,87 +59,65 @@ func (a *Aggregator) Add(serverID uint64, m protocol.Metrics) {
 	b.netIn = m.NetInSpeed
 	b.netOut = m.NetOutSpeed
 	b.load1Sum += m.Load1
+	b.tcpSum += float64(m.TCPConnCount)
+	b.udpSum += float64(m.UDPConnCount)
 	a.mu.Unlock()
 
-	a.updateTraffic(serverID, m.NetInTransfer, m.NetOutTransfer)
+	if err := a.store.updateTraffic(serverID, m, now); err != nil {
+		log.Printf("update traffic for server %d: %v", serverID, err)
+	}
 }
 
 // flush 把一个分钟桶写入 metrics_minute（调用方须持锁）。
-func (a *Aggregator) flush(serverID uint64, b *minuteBucket) {
+func (a *Aggregator) flush(serverID uint64, b *minuteBucket) bool {
 	if b.count == 0 {
-		return
+		return true
 	}
-	_, _ = a.store.db.Exec(
-		`INSERT OR REPLACE INTO metrics_minute(server_id,ts,cpu_avg,cpu_max,mem_used,disk_used,net_in,net_out,load1)
-		 VALUES(?,?,?,?,?,?,?,?,?)`,
-		serverID, b.minuteTs,
-		b.cpuSum/float64(b.count), b.cpuMax,
+	count := float64(b.count)
+	_, err := a.store.db.Exec(
+		`INSERT OR REPLACE INTO metrics_minute(server_id,ts,cpu_avg,cpu_max,mem_used,disk_used,net_in,net_out,load1,tcp_conn_count,udp_conn_count)
+		 SELECT id,?,?,?,?,?,?,?,?,?,? FROM servers WHERE id=?`,
+		b.minuteTs,
+		b.cpuSum/count, b.cpuMax,
 		b.memUsed, b.diskUsed, b.netIn, b.netOut,
-		b.load1Sum/float64(b.count),
+		b.load1Sum/count, b.tcpSum/count, b.udpSum/count, serverID,
 	)
+	if err != nil {
+		log.Printf("flush metrics for server %d: %v", serverID, err)
+	}
+	return err == nil
 }
 
 // FlushAll 立即落盘所有未满一分钟的桶（关机或定时调用）。
 func (a *Aggregator) FlushAll() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	minute := time.Now().Truncate(time.Minute).Unix()
 	for id, b := range a.buckets {
-		a.flush(id, b)
+		if a.flush(id, b) && b.minuteTs < minute {
+			delete(a.buckets, id)
+		}
 	}
 }
 
-// updateTraffic 累计计费周期流量（按每台服务器的重置日划分周期），
-// 处理 Agent 重启导致的计数器回退。
-func (a *Aggregator) updateTraffic(serverID, curIn, curOut uint64) {
-	tx, err := a.store.db.Begin()
-	if err != nil {
-		return
-	}
-	defer tx.Rollback()
-
-	var resetDay int
-	if err := tx.QueryRow(`SELECT reset_day FROM servers WHERE id=?`, serverID).Scan(&resetDay); err != nil {
-		resetDay = 1
-	}
-	ym := TrafficPeriodKey(time.Now(), resetDay)
-
-	var inBytes, outBytes, lastIn, lastOut uint64
-	row := tx.QueryRow(`SELECT in_bytes,out_bytes,last_in,last_out FROM traffic_monthly WHERE server_id=? AND year_month=?`, serverID, ym)
-	err = row.Scan(&inBytes, &outBytes, &lastIn, &lastOut)
-	if err != nil {
-		// 本月首条记录。
-		_, _ = tx.Exec(`INSERT INTO traffic_monthly(server_id,year_month,in_bytes,out_bytes,last_in,last_out) VALUES(?,?,?,?,?,?)`,
-			serverID, ym, 0, 0, curIn, curOut)
-		_ = tx.Commit()
-		return
-	}
-
-	// 计数器单调递增；若变小说明 Agent 重启，增量按当前值计。
-	var dIn, dOut uint64
-	if curIn >= lastIn {
-		dIn = curIn - lastIn
-	} else {
-		dIn = curIn
-	}
-	if curOut >= lastOut {
-		dOut = curOut - lastOut
-	} else {
-		dOut = curOut
-	}
-	_, _ = tx.Exec(`UPDATE traffic_monthly SET in_bytes=?, out_bytes=?, last_in=?, last_out=? WHERE server_id=? AND year_month=?`,
-		inBytes+dIn, outBytes+dOut, curIn, curOut, serverID, ym)
-	_ = tx.Commit()
+// ForgetServer 删除已注销服务器尚未落库的采样。
+func (a *Aggregator) ForgetServer(id uint64) {
+	a.mu.Lock()
+	delete(a.buckets, id)
+	a.mu.Unlock()
 }
 
 // MetricPoint 是历史查询返回的一个数据点。
 type MetricPoint struct {
-	Ts      int64   `json:"ts"`
-	CPU     float64 `json:"cpu"`
-	MemUsed uint64  `json:"mem_used"`
-	DiskUsed uint64 `json:"disk_used"`
-	NetIn   uint64  `json:"net_in"`
-	NetOut  uint64  `json:"net_out"`
-	Load1   float64 `json:"load1"`
+	Ts           int64   `json:"ts"`
+	CPU          float64 `json:"cpu"`
+	MemUsed      uint64  `json:"mem_used"`
+	DiskUsed     uint64  `json:"disk_used"`
+	NetIn        uint64  `json:"net_in"`
+	NetOut       uint64  `json:"net_out"`
+	Load1        float64 `json:"load1"`
+	TCPConnCount *uint64 `json:"tcp_conn_count"`
+	UDPConnCount *uint64 `json:"udp_conn_count"`
 }
 
 // History 返回指定服务器某时间范围的历史点。
@@ -146,8 +127,11 @@ func (s *Store) History(serverID uint64, from, to int64) ([]MetricPoint, error) 
 	if to-from > 24*3600 {
 		table = "metrics_hour"
 	}
+	// 读出时才将连接数均值取整，避免小时聚合时重复舍入。
 	rows, err := s.db.Query(
-		`SELECT ts,cpu_avg,mem_used,disk_used,net_in,net_out,load1 FROM `+table+
+		`SELECT ts,cpu_avg,CAST(mem_used AS INTEGER),CAST(disk_used AS INTEGER),
+		 CAST(net_in AS INTEGER),CAST(net_out AS INTEGER),load1,
+		 CAST(ROUND(tcp_conn_count) AS INTEGER),CAST(ROUND(udp_conn_count) AS INTEGER) FROM `+table+
 			` WHERE server_id=? AND ts>=? AND ts<=? ORDER BY ts`,
 		serverID, from, to,
 	)
@@ -158,7 +142,7 @@ func (s *Store) History(serverID uint64, from, to int64) ([]MetricPoint, error) 
 	out := []MetricPoint{}
 	for rows.Next() {
 		var p MetricPoint
-		if err := rows.Scan(&p.Ts, &p.CPU, &p.MemUsed, &p.DiskUsed, &p.NetIn, &p.NetOut, &p.Load1); err != nil {
+		if err := rows.Scan(&p.Ts, &p.CPU, &p.MemUsed, &p.DiskUsed, &p.NetIn, &p.NetOut, &p.Load1, &p.TCPConnCount, &p.UDPConnCount); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
