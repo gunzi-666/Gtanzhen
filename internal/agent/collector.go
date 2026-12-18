@@ -3,6 +3,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"runtime"
 	"time"
@@ -18,10 +19,15 @@ import (
 	"github.com/shirou/gopsutil/v3/process"
 )
 
-// netCounter 记录上一次网络采样，用于计算速率。
+type interfaceBytes struct {
+	in, out uint64
+}
+
+// 同一采集器重连时保留标识和累计值。每张网卡独立计算，防止新增网卡的历史流量被算入。
 type netCounter struct {
-	lastIn   uint64
-	lastOut  uint64
+	id       string
+	last     map[string]interfaceBytes
+	total    interfaceBytes
 	lastTime time.Time
 }
 
@@ -119,31 +125,42 @@ func (c *Collector) Metrics(ctx context.Context) protocol.Metrics {
 	return m
 }
 
-// fillNetwork 计算网络累计流量与瞬时速率。
+// fillNetwork 采集失败时不覆盖上一次成功的读数。
 func (c *Collector) fillNetwork(m *protocol.Metrics) {
-	counters, err := net.IOCounters(false)
+	counters, err := net.IOCounters(true)
 	if err != nil || len(counters) == 0 {
 		return
 	}
-	total := counters[0]
-	m.NetInTransfer = total.BytesRecv
-	m.NetOutTransfer = total.BytesSent
+	c.net.sample(m, counters, time.Now())
+}
 
-	now := time.Now()
-	if !c.net.lastTime.IsZero() {
-		elapsed := now.Sub(c.net.lastTime).Seconds()
-		if elapsed > 0 {
-			if total.BytesRecv >= c.net.lastIn {
-				m.NetInSpeed = uint64(float64(total.BytesRecv-c.net.lastIn) / elapsed)
+func (n *netCounter) sample(m *protocol.Metrics, counters []net.IOCountersStat, now time.Time) {
+	if n.id == "" {
+		n.id = rand.Text()
+	}
+	var delta interfaceBytes
+	next := make(map[string]interfaceBytes, len(counters))
+	for _, nic := range counters {
+		cur := interfaceBytes{nic.BytesRecv, nic.BytesSent}
+		next[nic.Name] = cur
+		if prev, ok := n.last[nic.Name]; ok {
+			if cur.in >= prev.in {
+				delta.in += cur.in - prev.in
 			}
-			if total.BytesSent >= c.net.lastOut {
-				m.NetOutSpeed = uint64(float64(total.BytesSent-c.net.lastOut) / elapsed)
+			if cur.out >= prev.out {
+				delta.out += cur.out - prev.out
 			}
 		}
 	}
-	c.net.lastIn = total.BytesRecv
-	c.net.lastOut = total.BytesSent
-	c.net.lastTime = now
+	n.total.in += delta.in
+	n.total.out += delta.out
+	m.NetCounterID = n.id
+	m.NetInTransfer, m.NetOutTransfer = n.total.in, n.total.out
+	if elapsed := now.Sub(n.lastTime).Seconds(); !n.lastTime.IsZero() && elapsed > 0 {
+		m.NetInSpeed = uint64(float64(delta.in) / elapsed)
+		m.NetOutSpeed = uint64(float64(delta.out) / elapsed)
+	}
+	n.last, n.lastTime = next, now
 }
 
 // rootPath 返回统计磁盘用量的根路径，按平台区分。

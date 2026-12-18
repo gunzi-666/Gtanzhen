@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"log"
+	"math"
 	"sync"
 	"time"
 
@@ -27,10 +28,16 @@ type Client struct {
 	cfg       Config
 	collector *Collector
 	executor  *Executor
+}
 
+// 每次重连使用独立的写锁和连接。上一轮尚未退出的任务不能向新连接写入。
+type clientSession struct {
+	*Client
 	mu   sync.Mutex
 	conn *websocket.Conn
 }
+
+const maxMessageBytes = 2 << 20 // 与面板的 WebSocket 消息上限一致。
 
 // NewClient 创建 Agent 客户端。
 func NewClient(cfg Config) *Client {
@@ -51,7 +58,11 @@ func (c *Client) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		start := time.Now()
 		err := c.connectOnce(ctx)
+		if time.Since(start) >= time.Minute {
+			backoff = time.Second
+		}
 		if err != nil {
 			log.Printf("connection closed: %v; retry in %s", err, backoff)
 		}
@@ -60,10 +71,7 @@ func (c *Client) Run(ctx context.Context) {
 			return
 		case <-time.After(backoff):
 		}
-		if backoff < 30*time.Second {
-			backoff *= 2
-		}
-		// 成功连过一段时间后重置退避在 connectOnce 内处理。
+		backoff = min(2*backoff, 30*time.Second)
 	}
 }
 
@@ -74,33 +82,27 @@ func (c *Client) connectOnce(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
-	c.mu.Lock()
-	c.conn = conn
-	c.mu.Unlock()
+	conn.SetReadLimit(maxMessageBytes)
+	s := &clientSession{Client: c, conn: conn}
 
 	// ReadMessage 不感知 ctx，收到退出信号时主动关连接让它立即返回，
 	// 否则 systemctl stop 会一直等到超时被 SIGKILL。
-	watchDone := make(chan struct{})
-	defer close(watchDone)
-	go func() {
-		select {
-		case <-ctx.Done():
-			conn.Close()
-		case <-watchDone:
-		}
-	}()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 
 	// 认证。
 	auth := protocol.AuthRequest{Secret: c.cfg.Secret, AgentVersion: Version}
-	if err := c.send(protocol.TypeAuth, "", auth); err != nil {
+	if err := s.send(protocol.TypeAuth, "", auth); err != nil {
 		return err
 	}
 
-	// 等待认证结果。
+	// 面板只在认证时保证回复，避免握手后一直卡在认证阶段。
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	_, data, err := conn.ReadMessage()
 	if err != nil {
 		return err
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	var msg protocol.Message
 	if err := unmarshal(data, &msg); err != nil {
 		return err
@@ -116,20 +118,32 @@ func (c *Client) connectOnce(ctx context.Context) error {
 		log.Printf("auth rejected: %s", ar.Message)
 		return errAuthRejected
 	}
+	period := c.cfg.ReportPeriod
 	if ar.ReportPeriod > 0 {
-		c.cfg.ReportPeriod = ar.ReportPeriod
+		period = ar.ReportPeriod
 	}
-	log.Printf("authenticated, server_id=%d, report every %ds", ar.ServerID, c.cfg.ReportPeriod)
+	if int64(period) > int64(math.MaxInt64/time.Second) {
+		return errUnexpected
+	}
+	log.Printf("authenticated, server_id=%d, report every %ds", ar.ServerID, period)
 
 	// 上报主机静态信息。
-	if err := c.send(protocol.TypeHostInfo, "", c.collector.HostInfo()); err != nil {
+	if err := s.send(protocol.TypeHostInfo, "", c.collector.HostInfo()); err != nil {
 		return err
 	}
 
 	loopCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	go c.reportLoop(loopCtx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer conn.Close() // 上报出错时唤醒阻塞的读循环，触发重连。
+		s.reportLoop(loopCtx, time.Duration(period)*time.Second)
+	}()
+	defer func() {
+		cancel()
+		conn.Close()
+		<-done // 下一次连接复用采集器前，保证本轮采集已经结束。
+	}()
 
 	// 读循环：处理下发任务与心跳。
 	for {
@@ -141,13 +155,13 @@ func (c *Client) connectOnce(ctx context.Context) error {
 		if err := unmarshal(data, &m); err != nil {
 			continue
 		}
-		c.handle(loopCtx, &m)
+		s.handle(loopCtx, &m)
 	}
 }
 
 // reportLoop 周期性采集并上报指标，同时发送心跳。
-func (c *Client) reportLoop(ctx context.Context) {
-	ticker := time.NewTicker(time.Duration(c.cfg.ReportPeriod) * time.Second)
+func (c *clientSession) reportLoop(ctx context.Context, period time.Duration) {
+	ticker := time.NewTicker(period)
 	defer ticker.Stop()
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
@@ -162,13 +176,15 @@ func (c *Client) reportLoop(ctx context.Context) {
 				return
 			}
 		case <-heartbeat.C:
-			_ = c.send(protocol.TypeHeartbeat, "", struct{}{})
+			if err := c.send(protocol.TypeHeartbeat, "", struct{}{}); err != nil {
+				return
+			}
 		}
 	}
 }
 
 // handle 处理面板下发的消息。
-func (c *Client) handle(ctx context.Context, m *protocol.Message) {
+func (c *clientSession) handle(ctx context.Context, m *protocol.Message) {
 	switch m.Type {
 	case protocol.TypeHeartbeat:
 		// 忽略，仅保活。
@@ -179,26 +195,44 @@ func (c *Client) handle(ctx context.Context, m *protocol.Message) {
 		}
 		go func() {
 			res := c.executor.Run(ctx, task)
-			_ = c.send(protocol.TypeTaskResult, task.TaskID, res)
+			if ctx.Err() == nil {
+				_ = c.send(protocol.TypeTaskResult, task.TaskID, res)
+			}
 		}()
 	}
 }
 
 // send 发送一条消息（加锁保证并发写安全）。
-func (c *Client) send(t protocol.MessageType, id string, payload any) error {
-	msg, err := protocol.NewMessage(t, id, time.Now().Unix(), payload)
-	if err != nil {
-		return err
-	}
-	data, err := marshal(msg)
-	if err != nil {
-		return err
-	}
+func (c *clientSession) send(t protocol.MessageType, id string, payload any) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.conn == nil {
-		return errNoConn
+	data, err := marshalMessage(t, id, payload)
+	if err != nil {
+		return err
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	return c.conn.WriteMessage(websocket.TextMessage, data)
+}
+
+func marshalMessage(t protocol.MessageType, id string, payload any) ([]byte, error) {
+	msg, err := protocol.NewMessage(t, id, time.Now().Unix(), payload)
+	if err != nil {
+		return nil, err
+	}
+	// JSON 中单字节可转义为 6 字节。只在实际超限时缩短命令或 ping 输出，
+	// 给消息信封和错误信息留出空间，避免面板因收到超大帧而断开连接。
+	if result, ok := payload.(protocol.TaskResult); ok && len(msg.Payload) > maxMessageBytes-1024 {
+		const safeBytes = (maxMessageBytes - 1024) / 12 // Output 和 Error 各留一半。
+		if len(result.Output) > safeBytes {
+			result.Output = result.Output[:safeBytes] + truncationNotice
+		}
+		if len(result.Error) > safeBytes {
+			result.Error = result.Error[:safeBytes] + truncationNotice
+		}
+		msg, err = protocol.NewMessage(t, id, msg.Ts, result)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return marshal(msg)
 }

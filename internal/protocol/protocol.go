@@ -82,12 +82,14 @@ type HostInfo struct {
 
 // Metrics 动态运行时指标。
 type Metrics struct {
-	CPU            float64 `json:"cpu"`      // 使用率百分比 0-100
-	MemUsed        uint64  `json:"mem_used"` // 字节
-	SwapUsed       uint64  `json:"swap_used"`
-	DiskUsed       uint64  `json:"disk_used"`
-	NetInSpeed     uint64  `json:"net_in_speed"`  // 字节/秒
-	NetOutSpeed    uint64  `json:"net_out_speed"` // 字节/秒
+	CPU         float64 `json:"cpu"`      // 使用率百分比 0-100
+	MemUsed     uint64  `json:"mem_used"` // 字节
+	SwapUsed    uint64  `json:"swap_used"`
+	DiskUsed    uint64  `json:"disk_used"`
+	NetInSpeed  uint64  `json:"net_in_speed"`  // 字节/秒
+	NetOutSpeed uint64  `json:"net_out_speed"` // 字节/秒
+	// 新 Agent 按采集器实例累计，断线重连时保留；旧 Agent 没有标识，使用系统累计值。
+	NetCounterID   string  `json:"net_counter_id,omitempty"`
 	NetInTransfer  uint64  `json:"net_in_transfer"`  // 累计入向字节
 	NetOutTransfer uint64  `json:"net_out_transfer"` // 累计出向字节
 	Load1          float64 `json:"load1"`
