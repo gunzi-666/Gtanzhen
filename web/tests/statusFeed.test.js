@@ -13,6 +13,7 @@ function fixture(t, hidden = false) {
   const active = []
   let locked = false
   let stale = false
+  let monitorsStale = false
 
   class Socket {
     constructor() { sockets.push(this) }
@@ -42,7 +43,8 @@ function fixture(t, hidden = false) {
   const stop = subscribeStatus({
     onServers: (list) => { stale = false; rows.push(list[0]?.id) },
     onStale: () => { stale = true },
-    onMonitors: () => {},
+    onMonitors: () => { monitorsStale = false },
+    onMonitorsStale: () => { monitorsStale = true },
     onActive: (value) => active.push(value),
     onLocked: () => { locked = true },
   })
@@ -57,6 +59,7 @@ function fixture(t, hidden = false) {
     sockets, rows, active, stop,
     get locked() { return locked },
     get stale() { return stale },
+    get monitorsStale() { return monitorsStale },
     get servers() { return requests.filter((r) => r.url.endsWith('/servers')) },
     get monitors() { return requests.filter((r) => r.url.endsWith('/monitors')) },
   }
@@ -178,4 +181,33 @@ test('stale indicator follows valid data, not just an open socket', async (t) =>
   window.dispatchEvent(new Event('online'))
   f.sockets.at(-1).push(3)
   assert.equal(f.stale, false)
+})
+
+test('monitor failures expire independently of a healthy server feed', async (t) => {
+  const f = fixture(t)
+  f.monitors[0].reply([{ id: 1, last_success: true }])
+  await flush()
+  assert.equal(f.monitorsStale, false)
+  for (const failure of ['http', 'timeout', 'invalid', 'recovered']) {
+    for (let i = 0; i < 5; i++) {
+      f.sockets[0].push(1)
+      t.mock.timers.tick(3000)
+      await flush()
+    }
+    const poll = f.monitors.at(-1)
+    if (failure === 'http') poll.reply({}, false)
+    if (failure === 'invalid') poll.reply(null)
+    if (failure === 'timeout') {
+      f.sockets[0].push(1)
+      t.mock.timers.tick(8000)
+      assert.ok(poll.signal.aborted)
+    }
+    if (failure === 'recovered') poll.reply([{ id: 1, last_success: true }])
+    await flush()
+    f.sockets[0].push(1)
+    assert.equal(f.monitorsStale, failure !== 'recovered')
+    assert.equal(f.stale, false)
+  }
+  window.dispatchEvent(new Event('offline'))
+  assert.ok(f.monitorsStale)
 })

@@ -38,15 +38,21 @@ const autoWS = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.ho
 async function saveSettings() {
   if (settingsBusy.value) return
   settingsBusy.value = true
-  const password = statusPassword.value
+  const section = tab.value
+  const data = settings.value
+  const payload = {
+    site: { site_name: data.site_name, status_background: data.status_background },
+    install: { github_repo: data.github_repo, agent_name: data.agent_name, public_ws_url: data.public_ws_url },
+    status: { status_password_enabled: data.status_password_enabled, status_password: statusPassword.value },
+    expire: { expire_notify_enabled: data.expire_notify_enabled, expire_notify_time: data.expire_notify_time || '09:00' },
+  }[section]
   try {
-    await api.put('/api/admin/settings', {
-      ...settings.value,
-      status_password: password,
-    })
-    if (password) settings.value.status_password_set = true
-    if (statusPassword.value === password) statusPassword.value = ''
-    if (!settings.value.expire_notify_time) settings.value.expire_notify_time = '09:00'
+    await api.put('/api/admin/settings', payload)
+    if (section === 'status' && payload.status_password) {
+      settings.value.status_password_set = true
+      if (statusPassword.value === payload.status_password) statusPassword.value = ''
+    }
+    if (section === 'expire' && !data.expire_notify_time) data.expire_notify_time = '09:00'
     toast('设置已保存')
   } catch (e) {
     toast('保存失败：' + e.message, 3000)
@@ -281,7 +287,7 @@ onMounted(async () => {
         <span v-if="settings.status_password_set" class="chip">已设置密码</span>
       </div>
       <div class="form-row" style="margin-top:14px">
-        <label>{{ settings.status_password_set ? '修改访问密码（留空 = 不修改）' : '设置访问密码（至少 4 位）' }}</label>
+        <label>{{ settings.status_password_set ? '修改访问密码（留空 = 不修改）' : '设置访问密码（至少 8 字节）' }}</label>
         <input v-model="statusPassword" type="password" placeholder="访客访问状态页需要输入的密码" autocomplete="new-password" />
       </div>
       <div class="actions">
@@ -324,7 +330,7 @@ onMounted(async () => {
       <template v-else>
         <div class="form-row">
           <label>Bot Token</label>
-          <input v-model="tgForm.bot_token" placeholder="123456:ABC-DEF..." />
+          <input v-model="tgForm.bot_token" type="password" autocomplete="off" placeholder="123456:ABC-DEF..." />
         </div>
         <div class="form-row">
           <label>Chat ID</label>

@@ -133,24 +133,18 @@ onMounted(load)
     </div>
 
     <h3 style="margin-top:28px">执行日志</h3>
+    <p class="muted">仅记录执行状态，命令输出只在本次执行时显示。</p>
     <div class="card">
       <table>
-        <thead><tr><th>时间</th><th>服务器</th><th>类型</th><th>结果</th><th>输出</th></tr></thead>
+        <thead><tr><th>时间</th><th>服务器</th><th>类型</th><th>结果</th></tr></thead>
         <tbody>
           <tr v-for="l in logs" :key="l.id">
             <td class="muted">{{ fmtTime(l.created_at) }}</td>
             <td>{{ serverName(l.server_id) }}</td>
             <td>{{ l.cron_id ? '计划' : '手动' }}</td>
             <td><span class="badge" :class="l.success ? 'online' : 'offline'">{{ l.success ? '成功' : '失败' }}</span></td>
-            <td class="command-cell">
-              <details v-if="l.output && l.output.length > 200">
-                <summary>查看日志（{{ l.output.length }} 字符）</summary>
-                <code class="log-out">{{ l.output }}</code>
-              </details>
-              <code v-else class="log-out">{{ l.output || '—' }}</code>
-            </td>
           </tr>
-          <tr v-if="logs.length === 0"><td colspan="5" class="muted" style="text-align:center">暂无日志</td></tr>
+          <tr v-if="logs.length === 0"><td colspan="4" class="muted" style="text-align:center">暂无日志</td></tr>
         </tbody>
       </table>
     </div>
@@ -178,9 +172,7 @@ onMounted(load)
 <style scoped>
 .checkbox-row .cb { width: auto; margin-right: 6px; }
 .command-cell { min-width: 12em; }
-.cmd, .log-out { font-family: monospace; font-size: 12px; white-space: pre-wrap; }
-summary { cursor: pointer; color: var(--text-dim); }
-details .log-out { display: block; max-height: 16em; overflow: auto; margin-top: 6px; }
+.cmd { font-family: monospace; font-size: 12px; white-space: pre-wrap; }
 .exec-controls { display: grid; grid-template-columns: 180px minmax(0, 1fr) auto; gap: 10px; }
 .exec-controls > * { min-width: 0; }
 @media (max-width: 540px) {

@@ -2,7 +2,7 @@
 import { nextTick, onMounted, ref, shallowRef, computed, watch } from 'vue'
 import { unlockStatus, fetchSite } from '../api'
 import { subscribeStatus } from '../statusFeed'
-import { fmtBytes, fmtSpeed, fmtUptime, fmtPercent, barLevel, tagColor, cpuSummary } from '../format'
+import { fmtBytes, fmtSpeed, fmtUptime, fmtTime, fmtPercent, barLevel, tagColor, cpuSummary } from '../format'
 import { getTheme, toggleTheme, readPreference, savePreference } from '../theme'
 import ServerCard from '../components/ServerCard.vue'
 import ServerDetail from '../components/ServerDetail.vue'
@@ -13,6 +13,7 @@ const hasSnapshot = ref(false)
 const stale = ref(false)
 let lastUpdate
 const monitors = shallowRef([])
+const monitorsStale = ref(false)
 const expandedId = ref(null)
 // 视图模式：card（卡片）/ list（长条列表），记忆到 localStorage。
 const savedView = readPreference('probe_view_mode', 'card')
@@ -146,7 +147,11 @@ watch(locked, (isLocked, _, onCleanup) => {
         if (!visible.some(s => s.id === expandedId.value)) expandedId.value = null
       }
     },
-    onMonitors: (rows) => { monitors.value = rows },
+    onMonitors: (rows) => {
+      monitors.value = rows
+      monitorsStale.value = false
+    },
+    onMonitorsStale: () => { monitorsStale.value = true },
     onActive: (active) => { feedActive.value = active },
     onStale: () => { stale.value = true },
     onLocked() {
@@ -155,6 +160,7 @@ watch(locked, (isLocked, _, onCleanup) => {
       stale.value = false
       servers.value = []
       monitors.value = []
+      monitorsStale.value = false
       expandedId.value = null
     },
   }))
@@ -191,6 +197,11 @@ async function loadSite() {
 onMounted(loadSite)
 
 const typeLabel = { ping: 'Ping', tcping: 'TCP', http_get: 'HTTP' }
+function monitorFailure(message) {
+  if (message === 'server offline') return '探测节点离线'
+  if (message === 'task timeout') return '探测超时'
+  return '探测失败'
+}
 </script>
 
 <template>
@@ -408,15 +419,16 @@ const typeLabel = { ping: 'Ping', tcping: 'TCP', http_get: 'HTTP' }
         <div class="monitor-grid">
           <div v-for="mo in monitors" :key="mo.id" class="card monitor-item">
             <div class="mo-head">
-              <span class="brand-dot" :class="{ pending: !mo.has_result, down: mo.has_result && !mo.last_success }"></span>
+              <span class="brand-dot" :class="monitorsStale || mo.stale || !mo.has_result ? 'pending' : { down: !mo.last_success }"></span>
               <b>{{ mo.name }}</b>
               <span class="chip">{{ typeLabel[mo.type] || mo.type }}</span>
             </div>
-            <div class="mo-target muted">{{ mo.target }}</div>
+            <div class="mo-time muted">上次探测 {{ fmtTime(mo.last_ts) }}</div>
             <div class="mo-status">
-              <span v-if="!mo.has_result" class="muted">等待首次探测</span>
+              <span v-if="monitorsStale || mo.stale" class="muted">状态未知 · {{ monitorsStale ? '等待更新' : '结果已过期' }}</span>
+              <span v-else-if="!mo.has_result" class="muted">等待首次探测</span>
               <span v-else-if="mo.last_success" class="ok">正常 · {{ mo.last_delay.toFixed(0) }}ms</span>
-              <span v-else class="fail">异常 · {{ mo.last_message || '探测失败' }}</span>
+              <span v-else class="fail">异常 · {{ monitorFailure(mo.last_message) }}</span>
             </div>
           </div>
         </div>
@@ -617,7 +629,7 @@ const typeLabel = { ping: 'Ping', tcping: 'TCP', http_get: 'HTTP' }
   gap: 8px;
 }
 .mo-head .chip { flex-shrink: 0; }
-.mo-target {
+.mo-time {
   font-size: 12px;
   margin: 6px 0 8px;
   word-break: break-all;

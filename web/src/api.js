@@ -1,6 +1,15 @@
 // 统一的 API 封装，所有请求携带 cookie（credentials: include）。
 
-async function request(url, options = {}) {
+import { requestPassword } from './dialog.js'
+
+let verification
+async function reauthenticate() {
+  const password = await requestPassword()
+  if (!password) throw new Error('已取消验证')
+  return request('/api/admin/reauth', { method: 'POST', body: JSON.stringify({ password }) }, false)
+}
+
+async function request(url, options = {}, canRetry = true) {
   const res = await fetch(url, {
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
@@ -12,6 +21,12 @@ async function request(url, options = {}) {
     data = text ? JSON.parse(text) : null
   } catch {
     // 非 JSON 响应
+  }
+  if (canRetry && res.status === 403 && data?.error === 'reauth_required' && url.startsWith('/api/admin/')) {
+    // 只重试服务端确认尚未执行的操作，不对超时或网络错误重发。
+    verification ??= reauthenticate().finally(() => { verification = null })
+    await verification
+    return request(url, options, false)
   }
   if (!res.ok) {
     // 后端 401 会带具体原因（unauthorized / status_locked）。

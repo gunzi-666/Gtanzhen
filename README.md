@@ -29,11 +29,13 @@ Linux Agent 从 `/proc/net/sockstat` 和 `/proc/net/sockstat6` 读取连接数�
 
 ## 换机与流量校正
 
-同一条安装命令对应同一个服务器条目。换机前请先停用旧机的 Agent，待面板显示离线后再在新机运行该命令。同一密钥同时只接受一个活跃连接。若要同时监控两台机器，请分别添加服务器。
+换机前请先停用旧机的 Agent，在后台为原条目轮换密钥，再复制新的安装命令到新机。轮换会断开旧连接并使旧密钥和领用码失效，不会清空已统计的流量。同一密钥同时只接受一个活跃连接。若要同时监控两台机器，请分别添加服务器。
 
-建议先升级面板，再升级 Agent。新版面板保留当前账期已累计的流量。换机、重启 Agent 或开始新账期时，第一条有效读数只用作起点。新版 Agent 按网卡分别累计增量，同一进程断线重连时可以接续计数。旧版 Agent 缺少采集器标识，每次重连都会重新确定起点，断线期间的流量可能漏计。
+建议先备份数据库，再按下文升级面板和 Agent。新版面板保留当前账期已累计的流量。换机、重启 Agent 或开始新账期时，第一条有效读数只用作起点。新版 Agent 按网卡分别累计增量，同一进程断线重连时可以接续计数。旧版 Agent 缺少采集器标识，每次重连都会重新确定起点，断线期间的流量可能漏计。
 
 面板不会自动改写已存的异常总量。若历史读数已误计入本期，请在后台「服务器」中点击「校正流量」，按账单填写本期入站和出站总量（GiB）并确认。两项都填 0 会清零本期，其他账期不受影响。校正后从下一条有效读数继续统计。各网卡的流量会相加，经过本机回环、网桥或隧道的流量可能与服务商的计费口径不同。
+
+单张网卡的计数突然回落时，先保留之前的高位。若下一次恢复，只计算真正增加的部分。低位持续增长时按重置处理。入站和出站各自判断。修改重置日会使用独立的起始日期，已有同一起始日期的账期保留原累计量。
 
 ## 架构
 
@@ -47,14 +49,22 @@ Agent (被控端)  --WebSocket-->  Server (面板)  <--HTTP/WS-->  浏览器
 - 通信协议：自定义 JSON 消息信封（见 `internal/protocol`）。
 - 存储：SQLite（WAL 模式），`store` 层集中所有 SQL，便于以后替换为 PostgreSQL。
 
-## 安全说明（远程执行）
+## 升级前请先阅读
 
-移除 SSH 后，远程执行命令是唯一的高危通道，已做如下加固：
+1. **先备份 SQLite 数据库**。建议使用 SQLite 在线备份或停服后完整备份，妥善保管其中的敏感配置。新版自动扩充表结构，按升级时各节点的重置日，把旧月份键补成完整账期起始日期。旧库没有保留历次重置日，无法还原已串账的历史。回退到旧版需同时恢复匹配的数据库备份。
+2. **先部署 HTTPS 反代**。生产环境使用 HTTPS 和 WSS。保留浏览器的 Host（含非默认端口），支持 WebSocket 升级，覆盖 X-Forwarded-Proto 和 X-Forwarded-For。在面板用 `PROBE_TRUSTED_PROXIES` 或 `-trusted-proxies` 明确列出直连反代地址或 CIDR，逗号分隔。仅允许反代访问后端端口。浏览器与 API 同源，前端开发用 Vite 代理。
+3. **先升级面板，再手动升级各 Agent**。旧版仍可通过受保护的连接上报，但远程命令、计划任务与自升级需两端都支持新签名。第一次迁移请使用本版管理脚本，不要用旧版菜单覆盖新配置。初始面板密码至少 12 字节，旧密码过短时可通过 `PROBE_PASS_FILE` 提供新初始值。后台已设置的凭据优先。
+4. **检查签名公钥**。使用发行方通过独立可信渠道提供的 Ed25519 公钥，设置 `PROBE_UPGRADE_KEY_FILE` 指向 PKIX PEM 文件。脚本会将其固定为实例目录下的 `upgrade.pub`。首次手动安装未配置公钥时会提示未验证签名，Agent 自升级保持关闭。已安装实例的手动更新、覆盖安装需要签名；仅在核实旧版来源且尚未固定公钥的迁移中可显式选择 `PROBE_ALLOW_UNSIGNED_UPGRADE=1`。固定公钥后不允许降级到无签名更新。
+5. **检查旧凭据**。旧安装脚本可能把凭据写入服务配置或命令行。迁移后请轮换原密钥、检查服务配置及既有日志。安装命令依赖对应版本的安装脚本和已发布二进制，测试分支与旧版 Release 不要混用。
 
-- 每台机器独立随机 secret，Agent 认证与命令签名均用它。
-- `exec_command` 使用 HMAC-SHA256 签名（含 task_id、命令、nonce、时间戳），Agent 侧校验签名并拒绝超过 5 分钟的旧签名（防重放）。
-- 命令输出截断至 1MB，默认超时 60 秒。
-- Agent 可用 `-disable-command` 单方面禁用远程执行。
+## 访问与任务安全
+
+- 本机回环允许 HTTP 和 WS。隔离测试环境如必须跨机明文连接，需分别显式启用面板 `-allow-insecure-http`（或 `PROBE_ALLOW_INSECURE_HTTP=1`）和 Agent `-allow-insecure-ws`（安装脚本使用 `PROBE_ALLOW_INSECURE_WS=1`）。明文会暴露身份和通信内容，公网不要启用。
+- 状态页密码或保护策略变化时，旧访客授权和实时连接失效。退出时同时注销当前浏览器的管理员和访客会话。登录验证超过 15 分钟后，后台写操作和按需读取密钥需要再验证管理员密码。安全配置读取失败时拒绝放行。
+- 公开页面隐藏节点和停用监控的历史同步隐藏。服务监控只展示必要的结果摘要。管理员列表不再批量返回完整密钥。通知渠道编辑时，敏感字段留空保留原值，更改接收目标时需要重新设置。
+- 命令和自升级使用独立于旧版的 v2 消息格式。HMAC-SHA256 覆盖任务类型、目标、连接随机标识、超时、任务 ID、时间和随机串。签名有效期 5 分钟，最多允许时钟领先 30 秒。去重表最多容纳 4096 条有效任务，满时拒绝新任务。Agent 重连时产生新连接标识。
+- 使用 `-disable-command` 或 `-disable-upgrade` 可分别禁用远程命令和面板自升级。Agent 和计划任务各有限制并发的机制。单个命令默认 60 秒超时，输出上限 1 MiB，必要时还会缩短以适应消息帧。即时结果仅在当次响应显示，提醒和新任务日志不含命令原文或输出。
+- 原有日志仍在数据库中。可选设置 `PROBE_LOG_RETENTION_DAYS` 为正整数，按天自动清理过期任务日志和告警事件，启用前请备份。默认不删除这两类历史。
 
 ## 一键部署（推荐）
 
@@ -63,12 +73,12 @@ Agent (被控端)  --WebSocket-->  Server (面板)  <--HTTP/WS-->  浏览器
 ### 部署面板（Linux）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gunzi-666/Gtanzhen/main/scripts/install-server.sh -o install-server.sh && sudo bash install-server.sh
+curl -fsSL https://raw.githubusercontent.com/gunzi-666/Gtanzhen/main/scripts/install-server.sh -o install-server.sh && sudo PROBE_TRUSTED_PROXIES=127.0.0.1 bash install-server.sh
 ```
 
 > 注意：不要用 `sudo bash <(curl ...)` 的写法（sudo 会关闭进程替换的文件描述符导致报 `/dev/fd/63: No such file or directory`），也不要用 `curl | sudo bash` 管道（脚本有交互式输入）。
 
-可加环境变量自定义：`PORT`、`ADMIN_USER`、`ADMIN_PASS`、`REPO`、`VERSION`。脚本会下载二进制、注册 systemd 服务并启动，最后打印面板地址与管理员密码，同时安装 `gtanzhen` 管理命令。
+示例假设反代与面板同机且来源为 127.0.0.1，请按实际反代配置。可通过 `PORT`、`ADMIN_USER`、`PROBE_PASS_FILE`、`REPO`、`VERSION` 自定义。初次安装留空会随机生成口令，保存在仅所有者可读的 `/opt/probe/admin.pass`。脚本同时安装 `gtanzhen` 管理命令。
 
 ### 管理命令 gtanzhen
 
@@ -85,20 +95,15 @@ curl -fsSL https://raw.githubusercontent.com/gunzi-666/Gtanzhen/main/scripts/gta
 
 ### 上线 Agent（Linux）
 
-1. 面板后台「服务器」页先点「安装设置」，填写 GitHub 仓库与面板对外 WS 地址。
-2. 每台服务器点「一键命令」，复制后在目标机器以 root 运行即可，例如：
+1. 在「服务器 → 安装设置」填写受信任的 GitHub 仓库和对外地址，例如 `wss://monitor.example.com/api/agent`。请确认 HTTPS 代理也转发同一路径下的 `/enroll` 请求。
+2. 在对应服务器点击「一键命令」，在目标机上执行。命令使用 5 分钟内有效的单次领用码。重新复制、轮换密钥或注销当前登录会使旧码失效。请勿分享剪贴板内容。长期密钥通过管道交给脚本，存入仅所有者可读的 `agent.secret` 文件。
+3. 若需手动安装，先把密钥写入受限文件，再从可信来源取得安装脚本。需要多实例时设置不同的 `--name`。可用以下命令安装命名实例。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gunzi-666/Gtanzhen/main/scripts/install-agent.sh -o agent.sh && sudo REPO=gunzi-666/Gtanzhen bash agent.sh ws://面板IP:8008/api/agent 该机secret
+sudo PROBE_UPGRADE_KEY_FILE=/etc/probe/release.pub PROBE_SECRET_FILE=/etc/probe/agent.secret bash scripts/install-agent.sh wss://monitor.example.com/api/agent --name hk
 ```
 
-Agent 会被注册为 `probe-agent` systemd 服务，开机自启、断线自动重连。
-
-**多实例**：同一台机器可以同时连接多个面板。给命令追加 `--name 实例名` 即可再装一份互不冲突的 Agent（服务名 `probe-agent-实例名`，目录 `/opt/probe-agent-实例名`）：
-
-```bash
-sudo REPO=owner/repo bash agent.sh ws://另一个面板IP:8008/api/agent 另一个secret --name hk
-```
+默认服务为 `probe-agent`，命名实例为 `probe-agent-hk`。管理脚本与两个安装入口依赖匹配版本的 `scripts/installer-v2.sh`。同目录找不到时会通过 HTTPS 获取，并先核对入口固定的 SHA-256 摘要。修改公共实现需同步更新三个入口及运行 `bash scripts/tests/install.sh`。
 
 ## 自动构建与发布（CI）
 
@@ -108,6 +113,16 @@ sudo REPO=owner/repo bash agent.sh ws://另一个面板IP:8008/api/agent 另一�
 git tag v1.0.0
 git push origin v1.0.0
 ```
+
+### 为发布制品签名
+
+发布工作流产生的校验和只用于核对文件内容。维护者需在受信任的签名环境对本次发布的原始文件签名，并将同名 `.sig` 文件加入对应 Release。密钥和签名操作由发行方控制，私钥不得存入仓库或发布目录。使用 OpenSSL 3：
+
+```bash
+PROBE_SIGNING_KEY_FILE=/secure/release-key.pem bash scripts/sign-release.sh dist-bin/probe-{agent,server}-*
+```
+
+签名绑定 SHA-256 摘要和对应平台文件名。未提供可信公钥、缺少签名、文件被改动或校验失败时，Agent 拒绝远程更新。不要直接信任与待验证制品同时下载的未知公钥。
 
 ## 快速开始（手动构建）
 
@@ -134,12 +149,12 @@ Windows PowerShell 下分别执行上述命令即可（不要使用 `&&` 连接�
 ### 2. 启动面板
 
 ```bash
-probe-server -addr :8008 -db probe.db -user admin -pass 你的密码
+probe-server -addr 127.0.0.1:8008 -db probe.db -user admin -pass-file /etc/probe/admin.pass
 ```
 
-也可用环境变量 `PROBE_ADDR` / `PROBE_DB` / `PROBE_USER` / `PROBE_PASS`。
+也可用 `PROBE_ADDR`、`PROBE_DB`、`PROBE_USER` 和 `PROBE_PASS_FILE`。凭据文件在 Unix 上使用 0600 或 0400 权限。
 
-打开 `http://面板IP:8008` 查看状态页，`#/login` 进入管理后台。
+在本机打开 `http://127.0.0.1:8008` 查看状态页，`#/login` 进入管理后台。
 
 ### 3. 添加服务器并部署 Agent
 
@@ -147,11 +162,11 @@ probe-server -addr :8008 -db probe.db -user admin -pass 你的密码
 2. 在目标机器运行：
 
 ```bash
-probe-agent -server ws://面板IP:8008/api/agent -secret 复制的secret
+probe-agent -server wss://monitor.example.com/api/agent -secret-file /etc/probe/agent.secret
 ```
 
 可选参数：`-period` 上报间隔（秒）、`-disable-command` 禁用远程执行。
-也支持环境变量 `PROBE_SERVER` / `PROBE_SECRET`。
+也支持环境变量 `PROBE_SERVER` 和 `PROBE_SECRET_FILE`。
 
 ## 开发
 

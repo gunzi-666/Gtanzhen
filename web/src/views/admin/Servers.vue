@@ -4,6 +4,7 @@ import { api } from '../../api'
 import { fmtBytes, fmtTime, tagColor } from '../../format'
 import { copyWithToast, toast } from '../../clipboard'
 import { confirmDialog } from '../../dialog'
+import { installCommand } from '../../installCommand'
 import ServerGroups from '../../components/ServerGroups.vue'
 import ServerGroupField from '../../components/ServerGroupField.vue'
 
@@ -124,16 +125,13 @@ function wsURL() {
   return `${proto}://${location.host}/api/agent`
 }
 
-// 生成某台服务器的一键安装命令；设置了实例名则追加 --name。
-function installCmd(s) {
-  const repo = settings.value.github_repo || 'gunzi-666/Gtanzhen'
-  const script = `https://raw.githubusercontent.com/${repo}/main/scripts/install-agent.sh`
-  const name = settings.value.agent_name ? ` --name ${settings.value.agent_name}` : ''
-  return `curl -fsSL ${script} -o agent.sh && sudo REPO=${repo} bash agent.sh ${wsURL()} ${s.secret}${name}`
-}
-
 async function copyCmd(s) {
-  await copyWithToast(installCmd(s), '一键安装命令已复制')
+  try {
+    const { ticket } = await api.post(`/api/admin/servers/${s.id}/install-ticket`, {})
+    await copyWithToast(installCommand(settings.value, wsURL(), ticket), '安装命令已复制，5 分钟内限用一次')
+  } catch (e) {
+    toast(e.message || '生成安装命令失败', 3500)
+  }
 }
 
 // 到期时间：unix 秒 ↔ 日期输入框（当天 23:59:59 到期）。
@@ -184,7 +182,7 @@ async function save() {
     if (editing.value) {
       await api.put(`/api/admin/servers/${editing.value.id}`, {
         ...body,
-        sort_order: f.sort_order, hidden: f.hidden, expires_at: dateToTs(f.expire_date),
+        sort_order: f.sort_order, hidden: f.hidden, expires_at: f.expire_date === tsToDate(editing.value.expires_at) ? editing.value.expires_at : dateToTs(f.expire_date),
         tags: parseTags(f.tags_text), reset_day: Math.min(28, Math.max(1, Number(f.reset_day) || 1)),
       })
     } else {
@@ -214,7 +212,24 @@ async function remove(s) {
 }
 
 async function copySecret(s) {
-  await copyWithToast(s.secret, 'secret 已复制')
+  try {
+    const { secret } = await api.post(`/api/admin/servers/${s.id}/secret`, {})
+    if (!secret) throw new Error('密钥不可用')
+    await copyWithToast(secret, '密钥已复制，请勿分享')
+  } catch (e) {
+    toast(e.message || '复制失败')
+  }
+}
+
+async function rotateSecret(s) {
+  if (!(await confirmDialog(`轮换「${s.name}」密钥将立即断开当前 Agent，旧密钥和安装命令失效。请用新的一键命令重新安装，已累计流量会保留。`, { title: '轮换密钥', okText: '确认轮换', danger: true }))) return
+  try {
+    await api.post(`/api/admin/servers/${s.id}/rotate-secret`, {})
+    toast('密钥已轮换，请重新复制安装命令')
+    await load()
+  } catch (e) {
+    toast(e.message || '轮换失败')
+  }
 }
 
 async function copyIP(ip) {
@@ -263,7 +278,7 @@ async function correctTraffic() {
 }
 
 // Agent 升级：下发后 Agent 下载最新版替换自身并重启，期间会短暂离线。
-const upgradingId = ref(0)
+const upgrading = ref(new Set())
 let refreshTimer
 let disposed = false
 onBeforeUnmount(() => {
@@ -273,8 +288,9 @@ onBeforeUnmount(() => {
   clearTimeout(refreshTimer)
 })
 async function upgradeAgent(s) {
-  if (!(await confirmDialog(`向「${s.name}」下发 Agent 升级任务？\nAgent 会下载最新版并自动重启，期间短暂离线。`, { title: '升级 Agent', okText: '升级' }))) return
-  upgradingId.value = s.id
+  if (!(await confirmDialog(`向「${s.name}」下发 Agent 升级任务？\nAgent 需预先配置可信升级公钥，验签通过后才会更新并自动重启。`, { title: '升级 Agent', okText: '升级' }))) return
+  if (upgrading.value.has(s.id)) return
+  upgrading.value.add(s.id)
   try {
     const res = await api.post(`/api/admin/servers/${s.id}/upgrade`, {})
     toast(res.output || '升级任务已完成，Agent 正在重启')
@@ -284,7 +300,7 @@ async function upgradeAgent(s) {
   } catch (e) {
     toast('升级失败：' + (e.message || e), 3500)
   } finally {
-    upgradingId.value = 0
+    upgrading.value.delete(s.id)
   }
 }
 
@@ -389,13 +405,14 @@ onMounted(() => {
             </td>
             <td class="muted note-cell" :class="{ blank: !s.note }"><span class="mobile-only">备注 </span>{{ s.note || '-' }}</td>
             <td class="secret-cell">
-              <span class="mobile-only muted">Secret </span><code class="secret">{{ s.secret.slice(0, 8) }}…</code>
+              <span class="mobile-only muted">Secret </span><code class="secret">{{ s.secret_hint || "••••" }}</code>
               <button class="ghost small" @click="copySecret(s)">复制</button>
+              <button class="ghost small" @click="rotateSecret(s)">轮换</button>
             </td>
             <td><div class="row-actions">
               <button class="ghost small" :disabled="!settingsReady" @click="copyCmd(s)">一键命令</button>
-              <button v-if="!isLatest(s)" class="ghost small" :disabled="!s.online || upgradingId === s.id" @click="upgradeAgent(s)">
-                {{ upgradingId === s.id ? '升级中…' : '升级' }}
+              <button v-if="!isLatest(s)" class="ghost small" :disabled="!s.online || upgrading.has(s.id)" @click="upgradeAgent(s)">
+                {{ upgrading.has(s.id) ? '升级中…' : '升级' }}
               </button>
               <button class="ghost small" @click="openEdit(s)">编辑</button>
               <button class="ghost small" @click="openCorrection(s)">校正流量</button>
@@ -411,7 +428,7 @@ onMounted(() => {
     <div v-if="settingsReady" class="install-hint card">
       <b>Agent 安装方式：</b>
       <div class="muted" style="margin:6px 0">推荐：点击每台服务器的「一键命令」，复制后在目标机器（Linux）以 root 运行，自动下载 Agent 并注册为 systemd 服务上线。面板地址默认取当前浏览器访问的地址（{{ wsURL() }}），也可在「设置」页固定指定。</div>
-      <div class="muted">手动：<code>probe-agent -server {{ wsURL() }} -secret 该服务器的secret</code></div>
+      <div class="muted">安装命令 5 分钟内仅可使用一次，重新复制或退出登录后旧命令失效。换机时建议先轮换密钥。公网连接请使用 WSS，手动运行可用 <code>probe-agent -server {{ wsURL() }} -secret-file /opt/probe-agent/agent.secret</code></div>
       <div class="muted" style="margin-top:6px">多实例：目标机器需要连接多个面板时，在「设置」页填写 Agent 实例名，一键命令会自动追加 <code style="display:inline;padding:2px 6px">--name 实例名</code>，多个 Agent 可共存互不影响。当前实例名：<b>{{ settings.agent_name || '（默认 probe-agent）' }}</b></div>
       <div v-if="!settings.github_repo" class="warn-tip">
         提示：尚未在「设置」页填写 GitHub 仓库，一键命令暂用默认仓库。
@@ -675,7 +692,7 @@ tr.checked { background: rgba(59, 130, 246, .08); }
   .ip { white-space: normal; overflow-wrap: anywhere; }
   .version-cell { grid-column: 2 / 4; white-space: normal; overflow-wrap: anywhere; }
   .expiry-cell { grid-column: 2 / -1; white-space: normal; }
-  .secret-cell { grid-area: 3 / 4; text-align: right; }
+  .secret-cell { grid-column: 2 / -1; }
   .note-cell { grid-column: 2 / -1; }
   td:last-child { grid-column: 1 / -1; }
   .row-actions { flex-wrap: wrap; justify-content: flex-start; }

@@ -7,7 +7,7 @@ const staleAfter = 4 * pushPeriod
 
 // 同一个标签页同时只有一份订阅。切换标签、恢复缓存页、系统睡眠和网络恢复
 // 可能触发不同的事件，多次唤醒不应重复发请求或重复注册定时器。
-export function subscribeStatus({ onServers, onMonitors, onLocked, onActive, onStale }) {
+export function subscribeStatus({ onServers, onMonitors, onMonitorsStale, onLocked, onActive, onStale }) {
   const events = new AbortController()
   const options = { signal: events.signal }
   let session
@@ -17,6 +17,7 @@ export function subscribeStatus({ onServers, onMonitors, onLocked, onActive, onS
     session.close()
     session = null
     onActive(false)
+    onMonitorsStale?.()
   }
 
   function stop() {
@@ -28,7 +29,7 @@ export function subscribeStatus({ onServers, onMonitors, onLocked, onActive, onS
     if (document.hidden) return pause()
     if (session && !session.stale()) return
     pause()
-    session = startFeed(onServers, onMonitors, onStale, () => {
+    session = startFeed(onServers, onMonitors, onMonitorsStale, onStale, () => {
       stop()
       onLocked()
     })
@@ -50,7 +51,7 @@ export function subscribeStatus({ onServers, onMonitors, onLocked, onActive, onS
   return stop
 }
 
-function startFeed(onServers, onMonitors, onStale, lock) {
+function startFeed(onServers, onMonitors, onMonitorsStale, onStale, lock) {
   const controller = new AbortController()
   const { signal } = controller
   let ws, retryTimer, monitorTimer
@@ -84,9 +85,14 @@ function startFeed(onServers, onMonitors, onStale, lock) {
   async function pollMonitors() {
     try {
       const rows = await fetchMonitors(signal)
-      if (!signal.aborted && Array.isArray(rows)) onMonitors(rows)
+      if (signal.aborted) return
+      if (Array.isArray(rows)) onMonitors(rows)
+      else onMonitorsStale?.()
     } catch (e) {
-      if (!signal.aborted && e.message === 'status_locked') return lock()
+      if (signal.aborted) return
+      if (e.message === 'status_locked') return lock()
+      // 服务器实时推送与服务监控是独立通道，推送正常不能证明上次探测仍有效。
+      onMonitorsStale?.()
     }
     if (!signal.aborted) monitorTimer = setTimeout(pollMonitors, 15000)
   }

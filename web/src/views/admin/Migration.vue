@@ -18,7 +18,7 @@ const CMD_RESTORE = `systemctl stop probe-server
 tar -xzf /root/probe-backup.tar.gz -C /opt/probe
 systemctl start probe-server`
 
-const CMD_AGENT_SED = `sed -i 's#ws://旧面板地址:端口#ws://新面板地址:端口#' /etc/systemd/system/probe-agent.service
+const CMD_AGENT_SED = `sed -i 's#wss://旧面板域名#wss://新面板域名#' /etc/systemd/system/probe-agent.service
 systemctl daemon-reload && systemctl restart probe-agent`
 </script>
 
@@ -113,10 +113,10 @@ systemctl daemon-reload && systemctl restart probe-agent`
         <ul>
           <li><b>务必先停面板再拷贝数据库</b>——运行中拷贝可能丢失 WAL 缓存里最近几分钟的数据。</li>
           <li><b>旧面板先别删</b>，确认新面板完全正常后再卸载，迁移期间随时可以回退。</li>
-          <li>若从未在后台修改过管理员用户名或密码，请使用新机器 systemd 服务配置里的对应初始值。</li>
+          <li>若从未在后台修改过管理员用户名或密码，请使用新机器设置的用户名及 /opt/probe/admin.pass 中的初始密码。</li>
           <li>Telegram 绑定、站点设置、状态页密码等都在数据库里，<b>会随迁移自动保留</b>。</li>
           <li>如果旧面板挂了 Nginx 反代 / HTTPS 证书，记得同步迁移对应的配置和证书。</li>
-          <li>新旧面板版本建议保持一致（都用脚本装 latest 即可），跨大版本迁移前先看发布说明。</li>
+          <li>请确认反代、WSS 和受信升级公钥已同步配置。跨版本更新前请备份数据库并阅读升级说明。</li>
         </ul>
       </div>
     </div>
