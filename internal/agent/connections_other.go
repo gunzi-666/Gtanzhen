@@ -2,14 +2,20 @@
 
 package agent
 
-import "github.com/shirou/gopsutil/v3/net"
+import (
+	"github.com/shirou/gopsutil/v3/net"
+	"probe/internal/protocol"
+)
 
-func connectionCounts() (tcp, udp uint64) {
+func fillConnectionCounts(m *protocol.Metrics) {
 	if conns, err := net.Connections("tcp"); err == nil {
-		tcp = uint64(len(conns))
+		m.TCPConnCount = uint64(len(conns))
+	} else {
+		m.TCPUnavailable = true
 	}
 	if conns, err := net.Connections("udp"); err == nil {
-		udp = uint64(len(conns))
+		m.UDPConnCount = uint64(len(conns))
+	} else {
+		m.UDPUnavailable = true
 	}
-	return tcp, udp
 }

@@ -49,6 +49,7 @@ func (m *Message) Decode(v any) error {
 
 // AuthRequest Agent -> 面板：认证请求。
 type AuthRequest struct {
+	TaskSession  string `json:"task_session,omitempty"` // 每次连接由 Agent 生成，重启前的签名不再有效
 	Secret       string `json:"secret"`
 	AgentVersion string `json:"agent_version"`
 }
@@ -97,8 +98,11 @@ type Metrics struct {
 	Load15         float64 `json:"load15"`
 	TCPConnCount   uint64  `json:"tcp_conn_count"`
 	UDPConnCount   uint64  `json:"udp_conn_count"`
-	ProcessCount   uint64  `json:"process_count"`
-	Uptime         uint64  `json:"uptime"` // 秒
+	// 缺省为 false，兼容没有可用性标记的旧 Agent。
+	TCPUnavailable bool   `json:"tcp_unavailable,omitempty"`
+	UDPUnavailable bool   `json:"udp_unavailable,omitempty"`
+	ProcessCount   uint64 `json:"process_count"`
+	Uptime         uint64 `json:"uptime"` // 秒
 }
 
 // TaskType 任务类型。
@@ -119,15 +123,16 @@ const (
 )
 
 // TaskDispatch 面板 -> Agent：下发的任务。
-// 对于 exec_command，Sign / Nonce / SignTs 共同用于防重放。
+// exec_command 和 upgrade 的完整任务都需要签名和一次性随机串。
 type TaskDispatch struct {
-	TaskID  string   `json:"task_id"`
-	Type    TaskType `json:"type"`
-	Target  string   `json:"target"`            // ping/tcping/http 的目标；exec 时为命令
-	Timeout int      `json:"timeout,omitempty"` // 秒
-	Sign    string   `json:"sign,omitempty"`    // exec_command 的 HMAC 签名
-	Nonce   string   `json:"nonce,omitempty"`   // 防重放随机串
-	SignTs  int64    `json:"sign_ts,omitempty"` // 签名时间戳（Unix 秒），用于新鲜度校验
+	TaskSession string   `json:"task_session,omitempty"`
+	TaskID      string   `json:"task_id"`
+	Type        TaskType `json:"type"`
+	Target      string   `json:"target"`            // ping/tcping/http 的目标；exec 时为命令
+	Timeout     int      `json:"timeout,omitempty"` // 秒
+	Sign        string   `json:"sign,omitempty"`    // v2 HMAC-SHA256 签名
+	Nonce       string   `json:"nonce,omitempty"`   // 防重放随机串
+	SignTs      int64    `json:"sign_ts,omitempty"` // 签名时间戳（Unix 秒），用于新鲜度校验
 }
 
 // TaskResult Agent -> 面板：任务执行结果。

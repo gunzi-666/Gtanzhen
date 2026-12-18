@@ -3,15 +3,17 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"probe/internal/protocol"
 	"testing"
 )
 
 func TestConnectionCounts(t *testing.T) {
 	tests := []struct {
-		name      string
-		sockstat  string
-		sockstat6 string
-		tcp, udp  uint64
+		name         string
+		sockstat     string
+		sockstat6    string
+		tcp, udp     uint64
+		noTCP, noUDP bool
 	}{
 		{
 			name: "dual stack",
@@ -37,7 +39,9 @@ func TestConnectionCounts(t *testing.T) {
 			sockstat6: "TCP6: inuse\nUDP6: inuse 2\n",
 			tcp:       3, udp: 2,
 		},
-		{name: "no summaries"},
+		{name: "no summaries", noTCP: true, noUDP: true},
+		{name: "zero TCP without UDP", sockstat: "TCP: inuse 0 tw 0\n", noUDP: true},
+		{name: "UDP without valid TCP", sockstat: "TCP: inuse -1\nUDP: inuse 0\n", noTCP: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -54,7 +58,12 @@ func TestConnectionCounts(t *testing.T) {
 					}
 				}
 			}
-			tcp, udp := connectionCounts()
+			var m protocol.Metrics
+			fillConnectionCounts(&m)
+			if m.TCPUnavailable != tt.noTCP || m.UDPUnavailable != tt.noUDP {
+				t.Fatalf("bad availability: %+v", m)
+			}
+			tcp, udp := m.TCPConnCount, m.UDPConnCount
 			if tcp != tt.tcp || udp != tt.udp {
 				t.Fatalf("got TCP=%d UDP=%d, want TCP=%d UDP=%d", tcp, udp, tt.tcp, tt.udp)
 			}

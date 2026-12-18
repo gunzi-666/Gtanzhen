@@ -36,9 +36,9 @@ func TestCommandCancellationStopsShellChildren(t *testing.T) {
 	}
 	// 只有 shell 被杀时，sleep 会一直持有管道，直到退出或触发 WaitDelay。
 	task := protocol.TaskDispatch{
-		Type: protocol.TaskExecCommand, Target: "sleep 4 & wait", SignTs: time.Now().Unix(),
+		TaskID: "test", Nonce: "n", Type: protocol.TaskExecCommand, Target: "sleep 4 & wait", SignTs: time.Now().Unix(),
 	}
-	task.Sign = protocol.SignExec("test", task.TaskID, task.Target, task.Nonce, task.SignTs)
+	task.Sign = protocol.SignTask("test", task)
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()

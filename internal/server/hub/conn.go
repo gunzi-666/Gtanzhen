@@ -6,7 +6,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -18,11 +17,12 @@ import (
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
-	CheckOrigin:     func(r *http.Request) bool { return true },
+	CheckOrigin:     func(r *http.Request) bool { return len(r.Header.Values("Origin")) == 0 },
 }
 
 // conn 封装一条 Agent 连接。
 type conn struct {
+	taskSession     string
 	ws              *websocket.Conn
 	serverID        uint64
 	legacyCounterID string // 无采集器标识的旧 Agent 仅在同一连接内连续计数
@@ -49,12 +49,13 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var auth protocol.AuthRequest
-	if err := msg.Decode(&auth); err != nil {
+	if err := msg.Decode(&auth); err != nil || len(auth.TaskSession) > 128 {
 		return
 	}
+	h.admission.RLock()
 	id, name, ok := h.auth(auth.Secret)
 	result := protocol.AuthResult{OK: ok, ServerID: id, ReportPeriod: h.reportPeriod}
-	c := &conn{ws: ws, serverID: id}
+	c := &conn{ws: ws, serverID: id, taskSession: auth.TaskSession}
 	if !ok {
 		result.Message = "invalid secret"
 	} else if !h.reserve(c) {
@@ -64,6 +65,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	} else {
 		defer h.unregister(c)
 	}
+	h.admission.RUnlock()
 	if err := c.sendMsg(protocol.TypeAuthResult, "", result); err != nil || !result.OK {
 		return
 	}
@@ -91,14 +93,8 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// agentIP 取 Agent 真实来源 IP：面板挂在反代后面时优先取转发头。
+// 反向代理来源只由 API 中间件按照可信代理名单解析。
 func agentIP(r *http.Request) string {
-	if v := r.Header.Get("X-Forwarded-For"); v != "" {
-		return strings.TrimSpace(strings.SplitN(v, ",", 2)[0])
-	}
-	if v := r.Header.Get("X-Real-IP"); v != "" {
-		return v
-	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
 	}

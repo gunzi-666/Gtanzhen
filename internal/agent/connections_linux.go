@@ -5,11 +5,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"probe/internal/protocol"
 )
 
 // Linux 只读内核汇总值。gopsutil 的 Connections 会遍历所有进程的
 // /proc/<pid>/fd 来查找连接归属，高连接数主机上每次采集的开销很大。
-func connectionCounts() (tcp, udp uint64) {
+func fillConnectionCounts(m *protocol.Metrics) {
+	m.TCPUnavailable, m.UDPUnavailable = true, true
 	root := os.Getenv("HOST_PROC")
 	if root == "" {
 		root = "/proc"
@@ -26,28 +29,32 @@ func connectionCounts() (tcp, udp uint64) {
 				continue
 			}
 			switch fields[0] {
-			case "TCP:":
-				// 两个地址族的 TIME_WAIT 都记在 sockstat 的 tw 中，只加一次。
-				tcp += sockstatValue(fields[1:], "inuse") + sockstatValue(fields[1:], "tw")
-			case "TCP6:":
-				tcp += sockstatValue(fields[1:], "inuse")
+			case "TCP:", "TCP6:":
+				if n, ok := sockstatValue(fields[1:], "inuse"); ok {
+					m.TCPUnavailable = false
+					m.TCPConnCount += n
+					// 两个地址族的 TIME_WAIT 都由 sockstat 汇总一次。
+					if fields[0] == "TCP:" {
+						tw, _ := sockstatValue(fields[1:], "tw")
+						m.TCPConnCount += tw
+					}
+				}
 			case "UDP:", "UDP6:":
-				udp += sockstatValue(fields[1:], "inuse")
+				if n, ok := sockstatValue(fields[1:], "inuse"); ok {
+					m.UDPUnavailable = false
+					m.UDPConnCount += n
+				}
 			}
 		}
 	}
-	return tcp, udp
 }
 
-func sockstatValue(fields []string, key string) uint64 {
+func sockstatValue(fields []string, key string) (uint64, bool) {
 	for i := 0; i+1 < len(fields); i += 2 {
 		if fields[i] == key {
 			n, err := strconv.ParseUint(fields[i+1], 10, 32)
-			if err != nil {
-				return 0
-			}
-			return n
+			return n, err == nil
 		}
 	}
-	return 0
+	return 0, false
 }

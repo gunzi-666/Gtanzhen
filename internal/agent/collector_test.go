@@ -41,3 +41,48 @@ func TestNetworkCounters(t *testing.T) {
 		t.Fatal("new collector reused old baseline")
 	}
 }
+
+// 同一网卡临时归零不能把开机以来累计流量重新记一遍，另一方向和其它网卡仍要正常采集。
+func TestTemporaryInterfaceCounterDrop(t *testing.T) {
+	const high = uint64(1) << 50
+	for _, low := range []uint64{0, 42, high - 1} {
+		var n netCounter
+		when := time.Unix(100, 0)
+		for i, cur := range []uint64{high, high + 100, low, low, high + 130} {
+			var m protocol.Metrics
+			n.sample(&m, []net.IOCountersStat{
+				{Name: "wan", BytesRecv: cur, BytesSent: high + uint64(i)*10},
+				{Name: "vpn", BytesRecv: uint64(i) * 4, BytesSent: uint64(i) * 6},
+			}, when)
+			if i == 4 {
+				if m.NetInTransfer != 146 || m.NetOutTransfer != 64 {
+					t.Fatalf("low=%d, cumulative in/out %d/%d", low, m.NetInTransfer, m.NetOutTransfer)
+				}
+				// wan 恢复时的 30 字节分摊至 6 秒，vpn 仍按 2 秒计算。
+				if m.NetInSpeed != 7 || m.NetOutSpeed != 8 {
+					t.Fatalf("low=%d, speed %d/%d", low, m.NetInSpeed, m.NetOutSpeed)
+				}
+			}
+			when = when.Add(2 * time.Second)
+		}
+	}
+}
+
+func TestInterfaceCountersResetIndependently(t *testing.T) {
+	var n netCounter
+	steps := []struct{ in, out, expectedIn, expectedOut uint64 }{
+		{1000, 2000, 0, 0},
+		{25, 2010, 0, 10},
+		{35, 0, 10, 10},
+		{40, 2020, 15, 20},
+		{50, 0, 25, 20},
+		{60, 10, 35, 30},
+	}
+	for i, step := range steps {
+		var m protocol.Metrics
+		n.sample(&m, []net.IOCountersStat{{Name: "wan", BytesRecv: step.in, BytesSent: step.out}}, time.Unix(int64(i), 0))
+		if m.NetInTransfer != step.expectedIn || m.NetOutTransfer != step.expectedOut {
+			t.Fatalf("step %d totals=%d/%d", i, m.NetInTransfer, m.NetOutTransfer)
+		}
+	}
+}

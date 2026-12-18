@@ -3,12 +3,15 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os/exec"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"probe/internal/protocol"
@@ -52,6 +55,9 @@ func runCommand(cmd *exec.Cmd) (string, error) {
 type Executor struct {
 	secret         string // 用于校验 exec 命令签名
 	disableCommand bool   // Agent 侧单方面禁用远程执行
+	guard          taskGuard
+	upgradeKey     ed25519.PublicKey
+	upgrading      atomic.Bool
 }
 
 // NewExecutor 创建任务执行器。
@@ -62,9 +68,23 @@ func NewExecutor(secret string, disableCommand bool) *Executor {
 // Run 执行一个任务并返回结果。
 func (e *Executor) Run(ctx context.Context, task protocol.TaskDispatch) protocol.TaskResult {
 	res := protocol.TaskResult{TaskID: task.TaskID, Type: task.Type}
+	if task.Timeout < 0 || int64(task.Timeout) > int64(math.MaxInt64/time.Second)-10 {
+		res.Error = "invalid task timeout"
+		return res
+	}
 	timeout := time.Duration(task.Timeout) * time.Second
 	if timeout <= 0 {
 		timeout = 10 * time.Second
+	}
+	if task.Type == protocol.TaskExecCommand || task.Type == protocol.TaskUpgrade {
+		if err := e.guard.accept(e.secret, task, time.Now()); err != nil {
+			res.Error = err.Error()
+			return res
+		}
+	} else if task.Sign != "" || task.Nonce != "" || task.SignTs != 0 {
+		// 不能把签名任务重新解释为无需验签的普通探测。
+		res.Error = "unexpected task signature"
+		return res
 	}
 
 	switch task.Type {
@@ -77,7 +97,7 @@ func (e *Executor) Run(ctx context.Context, task protocol.TaskDispatch) protocol
 	case protocol.TaskExecCommand:
 		e.exec(ctx, &res, task, timeout)
 	case protocol.TaskUpgrade:
-		e.upgrade(ctx, &res, task)
+		e.upgrade(ctx, &res, task, timeout)
 	default:
 		res.Error = "unknown task type"
 	}
@@ -145,22 +165,12 @@ func (e *Executor) ping(ctx context.Context, res *protocol.TaskResult, target st
 	res.Delay = float64(time.Since(start).Microseconds()) / 1000.0
 }
 
-// exec 执行远程命令，先做开关、签名与新鲜度校验。
+// exec 只执行通过 Run 验证的命令。
 func (e *Executor) exec(ctx context.Context, res *protocol.TaskResult, task protocol.TaskDispatch, timeout time.Duration) {
 	if e.disableCommand {
 		res.Error = "command execution disabled on this agent"
 		return
 	}
-	// 拒绝超过 5 分钟的旧签名，抵御重放。
-	if task.SignTs == 0 || time.Since(time.Unix(task.SignTs, 0)) > 5*time.Minute {
-		res.Error = "command signature expired"
-		return
-	}
-	if !protocol.VerifyExec(e.secret, task.TaskID, task.Target, task.Nonce, task.SignTs, task.Sign) {
-		res.Error = "invalid command signature"
-		return
-	}
-
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

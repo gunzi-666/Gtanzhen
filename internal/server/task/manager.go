@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"math"
 	"sync"
 	"time"
 
@@ -29,8 +30,9 @@ type Manager struct {
 	dispatcher Dispatcher
 	secretOf   SecretFunc
 
-	mu      sync.Mutex
-	pending map[string]pendingTask
+	mu        sync.Mutex
+	pending   map[string]pendingTask
+	upgrading map[uint64]bool
 }
 
 // NewManager 创建任务管理器。
@@ -39,6 +41,7 @@ func NewManager(d Dispatcher, secretOf SecretFunc) *Manager {
 		dispatcher: d,
 		secretOf:   secretOf,
 		pending:    make(map[string]pendingTask),
+		upgrading:  make(map[uint64]bool),
 	}
 }
 
@@ -70,6 +73,11 @@ func newTaskID() string {
 
 // Probe 下发一个探测任务（ping/tcping/http_get）并等待结果。
 func (m *Manager) Probe(serverID uint64, typ protocol.TaskType, target string, timeout int) (protocol.TaskResult, error) {
+	switch typ {
+	case protocol.TaskPing, protocol.TaskTCPing, protocol.TaskHTTPGet:
+	default:
+		return protocol.TaskResult{}, errors.New("invalid probe type")
+	}
 	task := protocol.TaskDispatch{
 		TaskID:  newTaskID(),
 		Type:    typ,
@@ -81,62 +89,68 @@ func (m *Manager) Probe(serverID uint64, typ protocol.TaskType, target string, t
 
 // RunCommand 下发一条已签名的远程执行命令并等待输出。
 func (m *Manager) RunCommand(serverID uint64, command string, timeout int) (string, error) {
-	secret, err := m.secretOf(serverID)
-	if err != nil {
-		return "", err
-	}
 	if timeout <= 0 {
 		timeout = 60
 	}
-	taskID := newTaskID()
-	nonce := newTaskID()
-	signTs := time.Now().Unix()
-	task := protocol.TaskDispatch{
-		TaskID:  taskID,
-		Type:    protocol.TaskExecCommand,
-		Target:  command,
-		Timeout: timeout,
-		Nonce:   nonce,
-		SignTs:  signTs,
-		Sign:    protocol.SignExec(secret, taskID, command, nonce, signTs),
-	}
-	res, err := m.dispatchAndWait(serverID, task, timeout)
-	if err != nil {
-		return "", err
-	}
-	if !res.Success && res.Error != "" {
-		return res.Output, errors.New(res.Error)
-	}
-	return res.Output, nil
+	return m.signedTask(serverID, protocol.TaskExecCommand, command, timeout)
 }
 
-// Upgrade 下发一条已签名的 Agent 自升级任务并等待结果。
-// url 是新二进制的下载地址，Agent 替换自身后退出由 systemd 拉起。
+// Upgrade 每个节点同时只接受一个升级请求。Agent 也会在本机执行互斥。
 func (m *Manager) Upgrade(serverID uint64, url string, timeout int) (string, error) {
+	m.mu.Lock()
+	if m.upgrading[serverID] {
+		m.mu.Unlock()
+		return "", errors.New("agent upgrade already in progress")
+	}
+	m.upgrading[serverID] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.upgrading, serverID)
+		m.mu.Unlock()
+	}()
+	if timeout <= 0 {
+		timeout = 180
+	}
+	return m.signedTask(serverID, protocol.TaskUpgrade, url, timeout)
+}
+
+func (m *Manager) signedTask(serverID uint64, kind protocol.TaskType, target string, timeout int) (string, error) {
 	secret, err := m.secretOf(serverID)
 	if err != nil {
 		return "", err
 	}
-	if timeout <= 0 {
-		timeout = 180
-	}
-	taskID := newTaskID()
-	nonce := newTaskID()
-	signTs := time.Now().Unix()
 	task := protocol.TaskDispatch{
-		TaskID:  taskID,
-		Type:    protocol.TaskUpgrade,
-		Target:  url,
+		TaskID:  newTaskID(),
+		Type:    kind,
+		Target:  target,
 		Timeout: timeout,
-		Nonce:   nonce,
-		SignTs:  signTs,
-		Sign:    protocol.SignExec(secret, taskID, url, nonce, signTs),
+		Nonce:   newTaskID(),
+		SignTs:  time.Now().Unix(),
+	}
+	// 旧版 Agent 可以继续上报指标，但不能接收新版签名任务。
+	if live, ok := m.dispatcher.(interface{ TaskSession(uint64) (string, bool) }); ok {
+		session, online := live.TaskSession(serverID)
+		if !online {
+			return "", ErrOffline
+		}
+		if session == "" {
+			return "", errors.New("该 Agent 需先手动升级以支持新版任务签名")
+		}
+		task.TaskSession = session
+	}
+	task.Sign = protocol.SignTask(secret, task)
+	if task.Sign == "" {
+		return "", errors.New("cannot sign task")
 	}
 	res, err := m.dispatchAndWait(serverID, task, timeout)
 	if err != nil {
 		return "", err
 	}
 	if !res.Success {
+		if res.Error == "" {
+			return res.Output, errors.New("agent task failed")
+		}
 		return res.Output, errors.New(res.Error)
 	}
 	return res.Output, nil
@@ -144,6 +158,9 @@ func (m *Manager) Upgrade(serverID uint64, url string, timeout int) (string, err
 
 // dispatchAndWait 送达任务并阻塞等待结果。
 func (m *Manager) dispatchAndWait(serverID uint64, task protocol.TaskDispatch, timeout int) (protocol.TaskResult, error) {
+	if int64(timeout) > int64(math.MaxInt64/time.Second)-10 {
+		return protocol.TaskResult{}, errors.New("invalid task timeout")
+	}
 	ch := make(chan protocol.TaskResult, 1)
 	m.mu.Lock()
 	m.pending[task.TaskID] = pendingTask{serverID: serverID, result: ch}
