@@ -113,9 +113,15 @@ func (a *API) protectHTTP(next http.Handler) http.Handler {
 		}
 		local := a.normalizeProxy(r)
 		scheme := "http"
+		// 反代未转发 X-Forwarded-Proto 时面板无从得知真实协议，
+		// 此时不比对 Origin 的协议，只认主机名，否则 HTTPS 页面的写操作会被误杀。
+		anyScheme := true
 		if secureRequest(r) {
 			scheme = "https"
-		} else if !local {
+			anyScheme = false
+		} else if local {
+			anyScheme = false
+		} else {
 			// 默认只告警：老部署多为明文直连或未配置可信代理，
 			// 直接拒绝会连同 Agent 接入一起断掉。开启 RequireHTTPS 才强制。
 			if a.deps.RequireHTTPS {
@@ -126,7 +132,8 @@ func (a *API) protectHTTP(next http.Handler) http.Handler {
 		}
 		if origins := r.Header.Values("Origin"); len(origins) > 0 {
 			u, err := url.Parse(origins[0])
-			if err != nil || len(origins) != 1 || u.Scheme != scheme || !strings.EqualFold(u.Host, r.Host) || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			schemeOK := u != nil && (u.Scheme == scheme || anyScheme && (u.Scheme == "http" || u.Scheme == "https"))
+			if err != nil || len(origins) != 1 || !schemeOK || !strings.EqualFold(u.Host, r.Host) || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 				writeError(w, http.StatusForbidden, "origin denied")
 				return
 			}

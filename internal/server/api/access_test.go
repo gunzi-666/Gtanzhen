@@ -148,11 +148,13 @@ func TestRequestPolicy(t *testing.T) {
 	for _, c := range []struct {
 		peer, origin string
 		code         int
+		proxied      bool
 	}{
-		{"192.0.2.1", "https://panel.test", 200},
-		{"192.0.2.1", "https://other.test", 403},
-		{"192.0.2.1", "http://panel.test", 403},
-		{"192.0.2.2", "https://panel.test", 403},
+		{"192.0.2.1", "https://panel.test", 200, true},
+		{"192.0.2.1", "https://other.test", 403, true},
+		{"192.0.2.1", "http://panel.test", 403, true},
+		// 不可信来源伪造的转发头一律丢弃，但请求本身按明文策略处理。
+		{"192.0.2.2", "https://panel.test", 200, false},
 	} {
 		r := httptest.NewRequest("POST", "http://panel.test/api/example", nil)
 		r.RemoteAddr = c.peer + ":1234"
@@ -162,8 +164,12 @@ func TestRequestPolicy(t *testing.T) {
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		a.protectHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if clientIP(r) != "192.0.2.9" || !secureRequest(r) {
-				t.Error("invalid proxy identity")
+			want, secure := c.peer, false
+			if c.proxied {
+				want, secure = "192.0.2.9", true
+			}
+			if clientIP(r) != want || secureRequest(r) != secure {
+				t.Errorf("invalid proxy identity from %s: %s", c.peer, clientIP(r))
 			}
 		})).ServeHTTP(w, r)
 		if w.Code != c.code || w.Header().Get("Access-Control-Allow-Credentials") != "" {
@@ -172,6 +178,32 @@ func TestRequestPolicy(t *testing.T) {
 	}
 	if _, err := ParseTrustedProxies("0.0.0.0/0"); err == nil {
 		t.Error("unbounded proxy trust")
+	}
+}
+
+// 反代未转发 X-Forwarded-Proto 时（宝塔等默认模板），HTTPS 页面的同源写操作
+// 不能被当成跨源拒绝；跨站 Origin 仍然拦截。
+func TestOriginWithoutForwardedProto(t *testing.T) {
+	a := testAccessAPI(t)
+	for _, c := range []struct {
+		origin string
+		code   int
+	}{
+		{"https://panel.test", 204},
+		{"http://panel.test", 204},
+		{"https://evil.test", 403},
+	} {
+		r := httptest.NewRequest("POST", "http://panel.test/api/example", nil)
+		r.RemoteAddr = "192.0.2.5:1234"
+		r.Header.Set("Origin", c.origin)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		a.protectHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(204)
+		})).ServeHTTP(w, r)
+		if w.Code != c.code {
+			t.Errorf("origin %s got %d", c.origin, w.Code)
+		}
 	}
 }
 
