@@ -1,5 +1,6 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { api } from '../../api'
 import { toast } from '../../clipboard'
 import { confirmDialog, alertDialog } from '../../dialog'
@@ -14,6 +15,10 @@ const tabs = [
   { key: 'telegram', label: 'Telegram' },
   { key: 'password', label: '账号安全' },
 ]
+const route = useRoute()
+watch(() => route.query.tab, (key) => {
+  tab.value = tabs.some((t) => t.key === key) ? key : 'site'
+}, { immediate: true })
 
 // ==== 站点设置（站点 / 安装 / 状态页 / 到期提醒共用一份） ====
 const settings = ref({
@@ -24,42 +29,48 @@ const settings = ref({
 })
 // 状态页密码输入框（仅在设置/修改时填写，保存后清空）。
 const statusPassword = ref('')
-const savingSettings = ref(false)
+// 多个标签共用整份设置，初次加载完成前不能用表单默认值覆盖其他标签。
+const settingsBusy = ref(true)
 
 // 自动推导的默认 WS 地址（public_ws_url 留空时生效）。
 const autoWS = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/agent`
 
 async function saveSettings() {
-  savingSettings.value = true
+  if (settingsBusy.value) return
+  settingsBusy.value = true
+  const password = statusPassword.value
   try {
     await api.put('/api/admin/settings', {
       ...settings.value,
-      status_password: statusPassword.value,
+      status_password: password,
     })
-    statusPassword.value = ''
+    if (password) settings.value.status_password_set = true
+    if (statusPassword.value === password) statusPassword.value = ''
+    if (!settings.value.expire_notify_time) settings.value.expire_notify_time = '09:00'
     toast('设置已保存')
-    settings.value = await api.get('/api/admin/settings')
   } catch (e) {
     toast('保存失败：' + e.message, 3000)
   } finally {
-    savingSettings.value = false
+    settingsBusy.value = false
   }
 }
 
-function toggleExpireNotify() {
-  if (!settings.value.expire_notify_enabled && !security.value.tg_bound) {
+function toggleExpireNotify(event) {
+  if (event.target.checked && !security.value.tg_bound) {
+    event.target.checked = false
     toast('开启到期提醒前请先绑定 Telegram Bot', 2500)
     return
   }
-  settings.value.expire_notify_enabled = !settings.value.expire_notify_enabled
+  settings.value.expire_notify_enabled = event.target.checked
 }
 
-function toggleStatusPassword() {
-  if (!settings.value.status_password_enabled && !settings.value.status_password_set && !statusPassword.value) {
+function toggleStatusPassword(event) {
+  if (event.target.checked && !settings.value.status_password_set && !statusPassword.value) {
+    event.target.checked = false
     toast('请先在下方设置访问密码，再开启', 2500)
     return
   }
-  settings.value.status_password_enabled = !settings.value.status_password_enabled
+  settings.value.status_password_enabled = event.target.checked
 }
 
 // ==== Telegram 绑定 ====
@@ -105,9 +116,14 @@ async function confirmBind() {
 }
 
 async function unbind() {
-  if (!(await confirmDialog('确定解除 Telegram 绑定？解绑后将无法修改密码。', { title: '解除绑定', okText: '解绑', danger: true }))) return
-  await api.post('/api/admin/tg/unbind', {})
-  await loadSecurity()
+  if (!(await confirmDialog('解绑后将关闭到期提醒。重新绑定前无法修改用户名或密码。', { title: '解除 Telegram 绑定', okText: '解绑', danger: true }))) return
+  try {
+    await api.post('/api/admin/tg/unbind', {})
+    settings.value.expire_notify_enabled = false
+    await loadSecurity().catch(() => toast('已解绑，请刷新页面查看最新状态'))
+  } catch (e) {
+    toast(e.message || '解除绑定失败', 3000)
+  }
 }
 
 // ==== 修改管理员用户名 ====
@@ -193,7 +209,12 @@ async function changePassword() {
 }
 
 onMounted(async () => {
-  ;[settings.value] = await Promise.all([api.get('/api/admin/settings'), loadSecurity()])
+  try {
+    ;[settings.value] = await Promise.all([api.get('/api/admin/settings'), loadSecurity()])
+    settingsBusy.value = false
+  } catch {
+    toast('读取设置失败，请刷新后重试', 3000)
+  }
 })
 </script>
 
@@ -204,7 +225,7 @@ onMounted(async () => {
     </div>
 
     <div class="seg tabs-seg">
-      <button v-for="t in tabs" :key="t.key" :class="{ active: tab === t.key }" @click="tab = t.key">
+      <button v-for="t in tabs" :key="t.key" :class="{ active: tab === t.key }" :aria-pressed="tab === t.key" @click="tab = t.key">
         {{ t.label }}
       </button>
     </div>
@@ -222,7 +243,7 @@ onMounted(async () => {
         <input v-model="settings.status_background" placeholder="https://example.com/bg.jpg" />
       </div>
       <div class="actions">
-        <button :disabled="savingSettings" @click="saveSettings">保存</button>
+        <button :disabled="settingsBusy" @click="saveSettings">保存</button>
       </div>
     </div>
 
@@ -243,7 +264,7 @@ onMounted(async () => {
         <input v-model="settings.agent_name" placeholder="留空 = 默认实例 probe-agent；填 hk 则为 probe-agent-hk" />
       </div>
       <div class="actions">
-        <button :disabled="savingSettings" @click="saveSettings">保存</button>
+        <button :disabled="settingsBusy" @click="saveSettings">保存</button>
       </div>
     </div>
 
@@ -253,7 +274,7 @@ onMounted(async () => {
       <p class="muted">开启后，访客需输入密码才能查看公开状态页（已登录的管理员不受影响）。</p>
       <div class="toggle-row">
         <label class="switch">
-          <input type="checkbox" :checked="settings.status_password_enabled" @click.prevent="toggleStatusPassword" />
+          <input type="checkbox" aria-label="状态页访问密码" :disabled="settingsBusy" :checked="settings.status_password_enabled" @change="toggleStatusPassword" />
           <span class="slider"></span>
         </label>
         <span>{{ settings.status_password_enabled ? '已开启' : '已关闭' }}</span>
@@ -264,7 +285,7 @@ onMounted(async () => {
         <input v-model="statusPassword" type="password" placeholder="访客访问状态页需要输入的密码" autocomplete="new-password" />
       </div>
       <div class="actions">
-        <button :disabled="savingSettings" @click="saveSettings">保存</button>
+        <button :disabled="settingsBusy" @click="saveSettings">保存</button>
       </div>
     </div>
 
@@ -274,7 +295,7 @@ onMounted(async () => {
       <p class="muted">给服务器设置了「到期时间」后（在服务器编辑里设置），到期前 3 天起每天在指定时间通过 Telegram 发送一条提醒。</p>
       <div class="toggle-row">
         <label class="switch">
-          <input type="checkbox" :checked="settings.expire_notify_enabled" @click.prevent="toggleExpireNotify" />
+          <input type="checkbox" aria-label="服务器到期提醒" :disabled="settingsBusy" :checked="settings.expire_notify_enabled" @change="toggleExpireNotify" />
           <span class="slider"></span>
         </label>
         <span>{{ settings.expire_notify_enabled ? '已开启' : '已关闭' }}</span>
@@ -285,7 +306,7 @@ onMounted(async () => {
         <input v-model="settings.expire_notify_time" type="time" style="max-width:160px" />
       </div>
       <div class="actions">
-        <button :disabled="savingSettings" @click="saveSettings">保存</button>
+        <button :disabled="settingsBusy" @click="saveSettings">保存</button>
       </div>
     </div>
 
@@ -387,12 +408,20 @@ onMounted(async () => {
   justify-content: center;
 }
 .tabs-seg {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   width: 100%;
   margin-bottom: 18px;
 }
 .tabs-seg button {
-  flex: 1;
+  padding: 6px 4px;
+}
+@media (max-width: 560px) {
+  .tabs-seg { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .inline-verify { flex-direction: column; }
+}
+.section {
+  overflow-wrap: anywhere;
 }
 .section h3 {
   margin: 0 0 4px;
@@ -413,7 +442,7 @@ onMounted(async () => {
   margin-top: 10px;
 }
 .inline-verify input {
-  flex: 1;
+  min-width: 0;
 }
 .warn-tip {
   color: var(--yellow);
@@ -421,6 +450,7 @@ onMounted(async () => {
 }
 .toggle-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }

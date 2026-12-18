@@ -21,17 +21,31 @@ async function request(url, options = {}) {
 }
 
 export const api = {
-  get: (url) => request(url),
+  get: (url, signal) => request(url, { signal }),
   post: (url, body) => request(url, { method: 'POST', body: JSON.stringify(body) }),
   put: (url, body) => request(url, { method: 'PUT', body: JSON.stringify(body) }),
   del: (url) => request(url, { method: 'DELETE' }),
 }
 
-// 公开状态数据。
-export const fetchPublicServers = () => api.get('/api/public/servers')
-export const fetchHistory = (serverId, hours) =>
-  api.get(`/api/public/history?server_id=${serverId}&hours=${hours}`)
-export const fetchMonitors = () => api.get('/api/public/monitors')
+// 公开状态请求需要同时响应页面退出和超时，防止挂起的请求永久占用轮询。
+async function publicGet(url, signal) {
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (signal?.aborted) abort()
+  else signal?.addEventListener('abort', abort, { once: true })
+  const timeout = setTimeout(abort, 8000)
+  try {
+    return await request(url, { signal: controller.signal, cache: 'no-store' })
+  } finally {
+    clearTimeout(timeout)
+    signal?.removeEventListener('abort', abort)
+  }
+}
+
+export const fetchPublicServers = (signal) => publicGet('/api/public/servers', signal)
+export const fetchHistory = (serverId, hours, signal) =>
+  publicGet(`/api/public/history?server_id=${serverId}&hours=${hours}`, signal)
+export const fetchMonitors = (signal) => publicGet('/api/public/monitors', signal)
 // 状态页密码解锁。
 export const unlockStatus = (password) => api.post('/api/public/unlock', { password })
 // 站点外观（站点名/背景图）。
@@ -56,7 +70,7 @@ export function openLiveSocket(onServers) {
   ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data)
-      if (msg.type === 'servers') onServers(msg.data || [])
+      if (msg.type === 'servers' && Array.isArray(msg.data)) onServers(msg.data)
     } catch {
       // 忽略解析错误
     }

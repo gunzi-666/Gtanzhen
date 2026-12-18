@@ -69,7 +69,7 @@ const metricLabel = {
 const eventMetrics = ['offline', 'online']
 function notifName(id) {
   const n = notifications.value.find((x) => x.id === id)
-  return n ? n.name : '无'
+  return n ? n.name : id ? `已移除的渠道 #${id}` : '无'
 }
 onMounted(load)
 </script>
@@ -83,13 +83,13 @@ onMounted(load)
 
     <div class="card">
       <table>
-        <thead><tr><th>名称</th><th>条件</th><th>持续</th><th>范围</th><th>通知</th><th>状态</th><th></th></tr></thead>
+        <thead><tr><th>名称</th><th>条件</th><th>持续</th><th>范围</th><th>通知</th><th>状态</th><th class="row-actions">操作</th></tr></thead>
         <tbody>
           <tr v-for="r in rules" :key="r.id">
             <td>{{ r.name }}</td>
-            <td>
+            <td class="condition">
               <span v-if="eventMetrics.includes(r.metric)">服务器{{ metricLabel[r.metric] }}</span>
-              <span v-else>{{ metricLabel[r.metric] }} {{ r.operator === 'gt' ? '>' : '<' }} {{ r.threshold }}</span>
+              <span v-else>{{ metricLabel[r.metric] || r.metric }} {{ r.operator === 'gt' ? '>' : '<' }} {{ r.threshold }}</span>
             </td>
             <td>{{ eventMetrics.includes(r.metric) ? '-' : r.duration + 's' }}</td>
             <td class="muted">{{ r.server_ids ? r.server_ids : '全部' }}</td>
@@ -161,6 +161,8 @@ onMounted(load)
           <label>通知渠道</label>
           <select v-model.number="form.notification_id">
             <option :value="0">不通知</option>
+            <option v-if="form.notification_id && !notifications.some(n => n.id === form.notification_id)"
+                    :value="form.notification_id" disabled>{{ notifName(form.notification_id) }}</option>
             <option v-for="n in notifications" :key="n.id" :value="n.id">{{ n.name }}</option>
           </select>
         </div>
@@ -177,8 +179,12 @@ onMounted(load)
 </template>
 
 <style scoped>
-.row-actions { display: flex; gap: 6px; }
+.condition { min-width: 9em; }
 .checkbox-row .cb { width: auto; margin-right: 6px; }
 .form-row.inline { display: flex; gap: 10px; }
-.form-row.inline > div { flex: 1; }
+.form-row.inline > div { flex: 1; min-width: 0; }
+@media (max-width: 420px) {
+  .form-row.inline { flex-wrap: wrap; }
+  .form-row.inline > div:first-child { flex-basis: 100%; }
+}
 </style>

@@ -47,7 +47,7 @@ export function confirmDialog(message, { title = '确认操作', okText = '确�
     }
     const onKey = (e) => {
       if (e.key === 'Escape') close(false)
-      if (e.key === 'Enter') close(true)
+      // Enter 交由当前聚焦的按钮处理，聚焦「取消」时不能误确认。
     }
 
     btnCancel.addEventListener('click', () => close(false))

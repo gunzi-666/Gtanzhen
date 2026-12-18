@@ -1,10 +1,16 @@
 <script setup>
-import { onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { logout, fetchSite } from '../../api'
+import { toast } from '../../clipboard'
 
 const router = useRouter()
+const route = useRoute()
+const main = ref(null)
 const siteName = ref('探针监控')
+const loggingOut = ref(false)
+
+watch(() => route.path, () => main.value?.scrollTo(0, 0), { flush: 'post' })
 
 onMounted(async () => {
   try {
@@ -16,8 +22,16 @@ onMounted(async () => {
 })
 
 async function doLogout() {
-  await logout()
-  router.push('/login')
+  if (loggingOut.value) return
+  loggingOut.value = true
+  try {
+    await logout()
+    await router.replace('/login')
+  } catch {
+    toast('退出登录失败，请检查网络后重试')
+  } finally {
+    loggingOut.value = false
+  }
 }
 
 // 侧边导航：分组 + 图标（内联 SVG path，16px stroke 风格）。
@@ -50,7 +64,7 @@ const navGroups = [
 <template>
   <div class="admin-layout">
     <aside class="sidebar">
-      <h1 class="side-brand"><span class="brand-dot"></span> {{ siteName }}</h1>
+      <h1 class="side-brand"><span class="brand-dot"></span><span class="site-name" :title="siteName">{{ siteName }}</span></h1>
 
       <nav class="side-nav">
         <div v-for="g in navGroups" :key="g.label" class="nav-group">
@@ -74,16 +88,16 @@ const navGroups = [
           <span>访问状态页</span>
           <span class="ext-mark">↗</span>
         </a>
-        <a class="nav-item logout" href="#" @click.prevent="doLogout">
+        <button class="nav-item logout" type="button" :disabled="loggingOut" @click="doLogout">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <path d="M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 17l5-5-5-5M15 12H3" />
           </svg>
-          <span>退出登录</span>
-        </a>
+          <span>{{ loggingOut ? '退出中…' : '退出登录' }}</span>
+        </button>
       </div>
     </aside>
-    <main class="admin-main">
+    <main class="admin-main" ref="main">
       <RouterView />
     </main>
   </div>
@@ -103,9 +117,21 @@ const navGroups = [
   gap: 9px;
   border-bottom: 1px solid var(--border);
   margin-bottom: 12px;
+  flex-shrink: 0;
+}
+.site-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.brand-dot {
+  flex-shrink: 0;
 }
 .side-nav {
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 .nav-group {
   margin-bottom: 14px;
@@ -163,12 +189,65 @@ const navGroups = [
   opacity: 0.6;
 }
 .side-foot {
+  flex-shrink: 0;
   margin-top: 16px;
   padding-top: 12px;
   border-top: 1px solid var(--border);
 }
+.nav-item.logout {
+  background: none;
+  width: 100%;
+  border: 0;
+  line-height: inherit;
+}
 .nav-item.logout:hover {
   color: var(--red);
   background: rgba(239, 68, 68, 0.08);
+}
+@media (max-width: 760px), (max-height: 330px) {
+  .admin-layout {
+    flex-direction: column;
+  }
+  .sidebar {
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 6px 12px 4px;
+    border: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .side-brand, .side-foot, .nav-group {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .side-brand { padding: 0 6px; }
+  .side-foot, .nav-group, .side-nav {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .side-foot {
+    grid-row: 1;
+    grid-column: 2;
+  }
+  .nav-item {
+    white-space: nowrap;
+    padding: 8px;
+    gap: 5px;
+    font-size: 13px;
+  }
+  .nav-item.logout { width: auto; }
+  .side-nav {
+    grid-column: 1 / -1;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .nav-group-label, .ext-mark, .nav-item.router-link-active::before { display: none; }
+  .admin-main { padding: 16px 12px; }
+}
+@media (max-width: 380px) {
+  .side-foot .nav-icon { display: none; }
 }
 </style>

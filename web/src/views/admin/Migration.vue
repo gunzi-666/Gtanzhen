@@ -61,8 +61,8 @@ systemctl daemon-reload && systemctl restart probe-agent`
           <h3>新机器：安装面板</h3>
         </div>
         <p class="muted">
-          运行一键管理脚本，选 <b>1) 安装 / 重装面板</b>。端口建议与旧面板保持一致，可以少改一处 Agent 配置；
-          管理员账号密码这一步随便设，登录用的是 systemd 里的配置，不在数据库内，稍后照常生效。
+          运行一键管理脚本，选 <b>1) 安装 / 重装面板</b>。端口建议与旧面板保持一致，可以少改一处 Agent 配置。
+          设置并保存新面板的初始管理员凭据。恢复数据库后，后台曾修改过的用户名或密码会优先使用数据库中的设置。
         </p>
         <pre class="cmd" title="点击复制" @click="copy(CMD_INSTALL)"><code>{{ CMD_INSTALL }}</code></pre>
       </div>
@@ -113,7 +113,7 @@ systemctl daemon-reload && systemctl restart probe-agent`
         <ul>
           <li><b>务必先停面板再拷贝数据库</b>——运行中拷贝可能丢失 WAL 缓存里最近几分钟的数据。</li>
           <li><b>旧面板先别删</b>，确认新面板完全正常后再卸载，迁移期间随时可以回退。</li>
-          <li><b>管理员账号密码不在数据库里</b>（存于 systemd 服务配置），新装面板时重新设置即可，不影响其它数据。</li>
+          <li>若从未在后台修改过管理员用户名或密码，请使用新机器 systemd 服务配置里的对应初始值。</li>
           <li>Telegram 绑定、站点设置、状态页密码等都在数据库里，<b>会随迁移自动保留</b>。</li>
           <li>如果旧面板挂了 Nginx 反代 / HTTPS 证书，记得同步迁移对应的配置和证书。</li>
           <li>新旧面板版本建议保持一致（都用脚本装 latest 即可），跨大版本迁移前先看发布说明。</li>
@@ -126,6 +126,7 @@ systemctl daemon-reload && systemctl restart probe-agent`
 <style scoped>
 .migrate-wrap {
   max-width: 860px;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -187,18 +188,9 @@ systemctl daemon-reload && systemctl restart probe-agent`
   cursor: pointer;
   overflow-x: auto;
   transition: border-color 0.15s;
-  position: relative;
 }
 .cmd:hover {
   border-color: var(--card-border-hover);
-}
-.cmd:hover::after {
-  content: '点击复制';
-  position: absolute;
-  top: 6px;
-  right: 10px;
-  font-size: 11px;
-  color: var(--text-dim);
 }
 .cmd code {
   font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;

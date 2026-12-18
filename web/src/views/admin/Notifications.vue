@@ -100,7 +100,7 @@ onMounted(load)
 
     <div class="card">
       <table>
-        <thead><tr><th>名称</th><th>类型</th><th>状态</th><th></th></tr></thead>
+        <thead><tr><th>名称</th><th>类型</th><th>状态</th><th class="row-actions">操作</th></tr></thead>
         <tbody>
           <tr v-for="n in list" :key="n.id">
             <td>{{ n.name }}</td>
@@ -172,6 +172,5 @@ onMounted(load)
 </template>
 
 <style scoped>
-.row-actions { display: flex; gap: 6px; }
 .checkbox-row .cb { width: auto; margin-right: 6px; }
 </style>
