@@ -14,11 +14,12 @@ type Monitor struct {
 	Interval  int    `json:"interval"`
 	Enabled   bool   `json:"enabled"`
 	CreatedAt int64  `json:"created_at"`
+	Revision  int64  `json:"-"` // 从调度到写回必须属于同一版探测配置。
 }
 
 // ListMonitors 返回全部监控项。
 func (s *Store) ListMonitors() ([]Monitor, error) {
-	rows, err := s.db.Query(`SELECT id,name,type,target,server_id,interval,enabled,created_at FROM monitors ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,name,type,target,server_id,interval,enabled,created_at,revision FROM monitors ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -27,7 +28,7 @@ func (s *Store) ListMonitors() ([]Monitor, error) {
 	for rows.Next() {
 		var m Monitor
 		var enabled int
-		if err := rows.Scan(&m.ID, &m.Name, &m.Type, &m.Target, &m.ServerID, &m.Interval, &enabled, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.Name, &m.Type, &m.Target, &m.ServerID, &m.Interval, &enabled, &m.CreatedAt, &m.Revision); err != nil {
 			return nil, err
 		}
 		m.Enabled = enabled == 1
@@ -36,36 +37,65 @@ func (s *Store) ListMonitors() ([]Monitor, error) {
 	return out, rows.Err()
 }
 
-// MonitorStatus 为状态页附带最近一次探测的结果。
+// MonitorStatus 仅包含公开状态页需要的字段，不返回探测地址、URL 参数或节点 ID。
 type MonitorStatus struct {
-	Monitor
+	ID          uint64  `json:"id"`
+	Name        string  `json:"name"`
+	Type        string  `json:"type"`
+	Interval    int     `json:"interval"`
+	Enabled     bool    `json:"enabled"`
 	LastSuccess bool    `json:"last_success"`
 	LastDelay   float64 `json:"last_delay"`
 	LastMessage string  `json:"last_message"`
 	HasResult   bool    `json:"has_result"`
+	LastTs      int64   `json:"last_ts"`
+	Stale       bool    `json:"stale"`
 }
 
-// PublicMonitors 利用 (monitor_id, ts) 主键查找最新一条，避免每个监控项单独查库。
+// 列表和历史统一过滤隐藏、已删除节点及停用项，兼容早期未绑定节点的监控。
+const visibleMonitor = `m.enabled=1 AND (m.server_id=0 OR EXISTS (
+	SELECT 1 FROM servers WHERE id=m.server_id AND hidden=0))`
+
+// 探测错误可能包含带凭据的 URL 或内网地址，只公布固定的结果摘要。
+func publicMonitorMessage(success bool, message string) string {
+	if success {
+		return ""
+	}
+	switch message {
+	case "server offline", "task timeout":
+		return message
+	default:
+		return "探测失败"
+	}
+}
+
+// PublicMonitors 按配置版本查找最新一条，避免新目标继承旧目标的结果。
 func (s *Store) PublicMonitors() ([]MonitorStatus, error) {
 	rows, err := s.db.Query(`
-		SELECT m.id,m.name,m.type,m.target,m.server_id,m.interval,m.created_at,
-		       COALESCE(r.success,0),COALESCE(r.delay,0),COALESCE(r.message,''),r.ts IS NOT NULL
+		SELECT m.id,m.name,m.type,m.interval,COALESCE(r.ts,0),
+		       COALESCE(r.success,0),COALESCE(r.delay,0),COALESCE(substr(r.message,1,32),''),r.ts IS NOT NULL
 		FROM monitors m
-		LEFT JOIN monitor_results r ON r.monitor_id=m.id AND r.ts=(
-			SELECT MAX(ts) FROM monitor_results WHERE monitor_id=m.id
+		LEFT JOIN monitor_results r ON r.monitor_id=m.id AND r.revision=m.revision AND r.ts=(
+			SELECT MAX(ts) FROM monitor_results WHERE monitor_id=m.id AND revision=m.revision
 		)
-		WHERE m.enabled=1 ORDER BY m.id`)
+		WHERE ` + visibleMonitor + ` ORDER BY m.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []MonitorStatus{}
+	now := time.Now().Unix()
 	for rows.Next() {
 		var m MonitorStatus
 		m.Enabled = true
-		if err := rows.Scan(&m.ID, &m.Name, &m.Type, &m.Target, &m.ServerID, &m.Interval, &m.CreatedAt,
+		if err := rows.Scan(&m.ID, &m.Name, &m.Type, &m.Interval, &m.LastTs,
 			&m.LastSuccess, &m.LastDelay, &m.LastMessage, &m.HasResult); err != nil {
 			return nil, err
+		}
+		if m.HasResult {
+			m.LastMessage = publicMonitorMessage(m.LastSuccess, m.LastMessage)
+			// 调度精度为 10 秒，允许两次间隔和探测超时的余量。
+			m.Stale = now-m.LastTs > 2*int64(max(m.Interval, 10))+30
 		}
 		out = append(out, m)
 	}
@@ -88,13 +118,15 @@ func (s *Store) CreateMonitor(m Monitor) (uint64, error) {
 	return uint64(id), nil
 }
 
-// UpdateMonitor 更新监控项。
+// UpdateMonitor 仅改名或间隔时保留历史；目标、节点、协议或启停变化时隔离旧结果。
 func (s *Store) UpdateMonitor(m Monitor) error {
 	if m.Interval <= 0 {
 		m.Interval = 60
 	}
 	res, err := s.db.Exec(
-		`UPDATE monitors SET name=?,type=?,target=?,server_id=?,interval=?,enabled=? WHERE id=?`,
+		`UPDATE monitors SET name=?1,type=?2,target=?3,server_id=?4,interval=?5,enabled=?6,
+			revision=revision + CASE WHEN type<>?2 OR target<>?3 OR server_id<>?4 OR enabled<>?6 THEN 1 ELSE 0 END
+		 WHERE id=?7`,
 		m.Name, m.Type, m.Target, m.ServerID, m.Interval, boolInt(m.Enabled), m.ID,
 	)
 	if err != nil {
@@ -122,30 +154,33 @@ func (s *Store) DeleteMonitor(id uint64) error {
 // MonitorResult 一次探测结果。
 type MonitorResult struct {
 	MonitorID uint64  `json:"monitor_id"`
+	Revision  int64   `json:"-"`
 	Ts        int64   `json:"ts"`
 	Success   bool    `json:"success"`
 	Delay     float64 `json:"delay"`
 	Message   string  `json:"message"`
 }
 
-// AddMonitorResult 写入一次探测结果，丢弃探测过程中已经删除的监控项的结果。
+// AddMonitorResult 仅保存结果摘要。写入时确认监控仍启用且版本未变，丢弃旧任务的迟到结果。
 func (s *Store) AddMonitorResult(r MonitorResult) error {
 	_, err := s.db.Exec(
-		`INSERT OR REPLACE INTO monitor_results(monitor_id,ts,success,delay,message)
-		 SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM monitors WHERE id=?)`,
-		r.MonitorID, r.Ts, boolInt(r.Success), r.Delay, r.Message, r.MonitorID,
+		`INSERT OR REPLACE INTO monitor_results(monitor_id,ts,success,delay,message,revision)
+		 SELECT id,?,?,?,?,revision FROM monitors WHERE id=? AND enabled=1 AND revision=?`,
+		r.Ts, boolInt(r.Success), r.Delay, publicMonitorMessage(r.Success, r.Message), r.MonitorID, r.Revision,
 	)
 	return err
 }
 
-// MonitorResults 返回某监控项最近 limit 条结果（按时间升序）。
+// MonitorResults 仅返回当前公开配置的最近 limit 条结果（按时间升序）。
 func (s *Store) MonitorResults(monitorID uint64, limit int) ([]MonitorResult, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	rows, err := s.db.Query(
 		`SELECT ts,success,delay,message FROM (
-			SELECT ts,success,delay,message FROM monitor_results WHERE monitor_id=? ORDER BY ts DESC LIMIT ?
+			SELECT r.ts,r.success,r.delay,substr(r.message,1,32) AS message FROM monitors m
+			JOIN monitor_results r ON r.monitor_id=m.id AND r.revision=m.revision
+			WHERE m.id=? AND `+visibleMonitor+` ORDER BY r.ts DESC LIMIT ?
 		) ORDER BY ts ASC`,
 		monitorID, limit,
 	)
@@ -161,6 +196,7 @@ func (s *Store) MonitorResults(monitorID uint64, limit int) ([]MonitorResult, er
 			return nil, err
 		}
 		r.Success = success == 1
+		r.Message = publicMonitorMessage(r.Success, r.Message)
 		out = append(out, r)
 	}
 	return out, rows.Err()

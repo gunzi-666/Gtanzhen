@@ -10,17 +10,19 @@ import (
 
 // minuteBucket 累积某台服务器当前分钟内的采样。
 type minuteBucket struct {
-	minuteTs int64 // 该分钟起始 Unix 秒
-	count    int
-	cpuSum   float64
-	cpuMax   float64
-	memUsed  uint64
-	diskUsed uint64
-	netIn    uint64
-	netOut   uint64
-	load1Sum float64
-	tcpSum   float64
-	udpSum   float64
+	minuteTs   int64 // 该分钟起始 Unix 秒
+	count      int
+	cpuSum     float64
+	cpuMax     float64
+	memUsed    uint64
+	diskUsed   uint64
+	netIn      uint64
+	netOut     uint64
+	load1Sum   float64
+	tcpSum     float64
+	udpSum     float64
+	tcpMissing int
+	udpMissing int
 }
 
 // Aggregator 把高频原始指标聚合为分钟级并落库，同时维护月流量。
@@ -28,27 +30,36 @@ type Aggregator struct {
 	store   *Store
 	mu      sync.Mutex
 	buckets map[uint64]*minuteBucket
+	retry   map[uint64][]*minuteBucket // 只保留未成功写入的已结束分钟
 }
 
 // NewAggregator 创建聚合器。
 func NewAggregator(s *Store) *Aggregator {
-	return &Aggregator{store: s, buckets: make(map[uint64]*minuteBucket)}
+	return &Aggregator{store: s, buckets: make(map[uint64]*minuteBucket), retry: make(map[uint64][]*minuteBucket)}
 }
 
 // Add 接收一条原始指标采样。
 func (a *Aggregator) Add(serverID uint64, m protocol.Metrics) {
+	a.mu.Lock()
 	now := time.Now()
 	minuteTs := now.Truncate(time.Minute).Unix()
-
-	a.mu.Lock()
 	b, ok := a.buckets[serverID]
 	if !ok || b.minuteTs != minuteTs {
-		if ok && b.count > 0 {
-			a.flush(serverID, b)
+		if ok && !a.flush(serverID, b) {
+			a.retry[serverID] = append(a.retry[serverID], b)
 		}
 		b = &minuteBucket{minuteTs: minuteTs}
 		a.buckets[serverID] = b
 	}
+	b.add(m)
+	a.mu.Unlock()
+
+	if err := a.store.updateTraffic(serverID, m, now); err != nil {
+		log.Printf("update traffic for server %d: %v", serverID, err)
+	}
+}
+
+func (b *minuteBucket) add(m protocol.Metrics) {
 	b.count++
 	b.cpuSum += m.CPU
 	if m.CPU > b.cpuMax {
@@ -59,13 +70,24 @@ func (a *Aggregator) Add(serverID uint64, m protocol.Metrics) {
 	b.netIn = m.NetInSpeed
 	b.netOut = m.NetOutSpeed
 	b.load1Sum += m.Load1
-	b.tcpSum += float64(m.TCPConnCount)
-	b.udpSum += float64(m.UDPConnCount)
-	a.mu.Unlock()
-
-	if err := a.store.updateTraffic(serverID, m, now); err != nil {
-		log.Printf("update traffic for server %d: %v", serverID, err)
+	if m.TCPUnavailable {
+		b.tcpMissing++
+	} else {
+		b.tcpSum += float64(m.TCPConnCount)
 	}
+	if m.UDPUnavailable {
+		b.udpMissing++
+	} else {
+		b.udpSum += float64(m.UDPConnCount)
+	}
+}
+
+// 缺测不能算作零，整分钟缺测保留 SQL NULL，小时 AVG 会自动略过。
+func connectionMean(sum float64, valid int) any {
+	if valid <= 0 {
+		return nil
+	}
+	return sum / float64(valid)
 }
 
 // flush 把一个分钟桶写入 metrics_minute（调用方须持锁）。
@@ -80,7 +102,10 @@ func (a *Aggregator) flush(serverID uint64, b *minuteBucket) bool {
 		b.minuteTs,
 		b.cpuSum/count, b.cpuMax,
 		b.memUsed, b.diskUsed, b.netIn, b.netOut,
-		b.load1Sum/count, b.tcpSum/count, b.udpSum/count, serverID,
+		b.load1Sum/count,
+		connectionMean(b.tcpSum, b.count-b.tcpMissing),
+		connectionMean(b.udpSum, b.count-b.udpMissing),
+		serverID,
 	)
 	if err != nil {
 		log.Printf("flush metrics for server %d: %v", serverID, err)
@@ -88,22 +113,41 @@ func (a *Aggregator) flush(serverID uint64, b *minuteBucket) bool {
 	return err == nil
 }
 
-// FlushAll 立即落盘所有未满一分钟的桶（关机或定时调用）。
-func (a *Aggregator) FlushAll() {
+// FlushAll 重试失败的分钟桶并落盘当前桶。返回是否全部成功，用于决定能否推进小时汇总。
+func (a *Aggregator) FlushAll() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	minute := time.Now().Truncate(time.Minute).Unix()
+	now := time.Now()
+	cutoff := now.Add(-minuteRetention).Unix()
+	for id, pending := range a.retry {
+		// 若数据库仍不可写，保留队列，下轮从第一个失败的分钟继续。
+		for len(pending) > 0 && (pending[0].minuteTs < cutoff || a.flush(id, pending[0])) {
+			pending[0] = nil
+			pending = pending[1:]
+		}
+		if len(pending) == 0 {
+			delete(a.retry, id)
+		} else {
+			a.retry[id] = pending
+		}
+	}
+	complete := len(a.retry) == 0
+	minute := now.Truncate(time.Minute).Unix()
 	for id, b := range a.buckets {
-		if a.flush(id, b) && b.minuteTs < minute {
+		if !a.flush(id, b) {
+			complete = false
+		} else if b.minuteTs < minute {
 			delete(a.buckets, id)
 		}
 	}
+	return complete
 }
 
 // ForgetServer 删除已注销服务器尚未落库的采样。
 func (a *Aggregator) ForgetServer(id uint64) {
 	a.mu.Lock()
 	delete(a.buckets, id)
+	delete(a.retry, id)
 	a.mu.Unlock()
 }
 
@@ -120,7 +164,7 @@ type MetricPoint struct {
 	UDPConnCount *uint64 `json:"udp_conn_count"`
 }
 
-// History 返回指定服务器某时间范围的历史点。
+// History 仅返回可见服务器的历史，公开查询与状态页列表遵循相同的可见性。
 // 范围超过 24 小时用小时表，否则用分钟表。
 func (s *Store) History(serverID uint64, from, to int64) ([]MetricPoint, error) {
 	table := "metrics_minute"
@@ -132,7 +176,8 @@ func (s *Store) History(serverID uint64, from, to int64) ([]MetricPoint, error) 
 		`SELECT ts,cpu_avg,CAST(mem_used AS INTEGER),CAST(disk_used AS INTEGER),
 		 CAST(net_in AS INTEGER),CAST(net_out AS INTEGER),load1,
 		 CAST(ROUND(tcp_conn_count) AS INTEGER),CAST(ROUND(udp_conn_count) AS INTEGER) FROM `+table+
-			` WHERE server_id=? AND ts>=? AND ts<=? ORDER BY ts`,
+			` WHERE server_id=(SELECT id FROM servers WHERE id=? AND hidden=0)
+			  AND ts>=? AND ts<=? ORDER BY ts`,
 		serverID, from, to,
 	)
 	if err != nil {
@@ -150,8 +195,14 @@ func (s *Store) History(serverID uint64, from, to int64) ([]MetricPoint, error) 
 	return out, rows.Err()
 }
 
-// TrafficMonth 返回某服务器指定月份（YYYY-MM）的进出流量字节数。
+// TrafficMonth 可按账期起始日 YYYY-MM-DD 精确查询。兼容原来的 YYYY-MM
+// 查询时返回该月最先建立的账单，避免改重置日后同月历史查询串账。
 func (s *Store) TrafficMonth(serverID uint64, ym string) (in, out uint64) {
-	_ = s.db.QueryRow(`SELECT in_bytes,out_bytes FROM traffic_monthly WHERE server_id=? AND year_month=?`, serverID, ym).Scan(&in, &out)
+	first, last := ym, ym
+	if len(ym) == 7 {
+		first, last = ym+"-01", ym+"-28"
+	}
+	_ = s.db.QueryRow(`SELECT in_bytes,out_bytes FROM traffic_monthly
+		WHERE server_id=? AND year_month BETWEEN ? AND ? ORDER BY rowid LIMIT 1`, serverID, first, last).Scan(&in, &out)
 	return
 }

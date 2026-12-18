@@ -193,3 +193,148 @@ func TestRollupCatchesMissedHours(t *testing.T) {
 		t.Fatal(err, points)
 	}
 }
+
+func TestLegacyCounterTemporaryDip(t *testing.T) {
+	s, id := trafficStore(t)
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.Local)
+	const high = uint64(1) << 50
+	steps := []struct{ in, out, totalIn, totalOut uint64 }{
+		{high, high, 0, 0},
+		{high + 100, high + 10, 100, 10},
+		{0, high + 20, 100, 20},
+		{0, high + 30, 100, 30},
+		{high + 120, 99, 120, 30},
+		{high + 130, 105, 130, 36},
+		{100, 108, 130, 39},
+		{101, 110, 131, 41},
+	}
+	for i, step := range steps {
+		err := s.updateTraffic(id, protocol.Metrics{NetCounterID: "legacy-on-one-connection", NetInTransfer: step.in, NetOutTransfer: step.out}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in, out := s.TrafficMonth(id, "2026-01-01"); in != step.totalIn || out != step.totalOut {
+			t.Fatalf("step %d totals=%d/%d", i, in, out)
+		}
+	}
+}
+
+func TestChangingResetDayKeepsPreviousBills(t *testing.T) {
+	s, id := trafficStore(t)
+	setDay := func(day int) {
+		t.Helper()
+		if err := s.UpdateServer(id, "test", "", 0, false, 0, nil, "", day); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(month time.Month, n uint64) {
+		t.Helper()
+		now := time.Date(2026, month, 18, 12, 0, 0, 0, time.Local)
+		if err := s.updateTraffic(id, protocol.Metrics{NetCounterID: "agent", NetInTransfer: n, NetOutTransfer: 2 * n}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(period string, want uint64) {
+		t.Helper()
+		if in, out := s.TrafficMonth(id, period); in != want || out != 2*want {
+			t.Fatalf("%s totals=%d/%d, want %d/%d", period, in, out, want, 2*want)
+		}
+	}
+	write(11, 1)
+	write(11, 101)
+	write(12, 103)
+	write(12, 113)
+	setDay(20)
+	write(12, 114)
+	write(12, 121)
+	check("2026-11", 100)
+	check("2026-11-01", 100)
+	check("2026-11-20", 7)
+	check("2026-12-01", 10)
+	setDay(1)
+	write(12, 125)
+	write(12, 126)
+	check("2026-12-01", 11)
+	check("2026-11-20", 7)
+}
+
+func TestCorrectionUsesExactPeriod(t *testing.T) {
+	s, id := trafficStore(t)
+	// 28 号与 27 号可能在不同月，也可能指向同月，均需保护旧账。
+	for _, day := range []int{28, 27} {
+		if err := s.UpdateServer(id, "test", "", 0, false, 0, nil, "", day); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := s.ListServers()
+		if err != nil || len(rows) != 1 {
+			t.Fatal(err)
+		}
+		if rows[0].TrafficIn != 0 || rows[0].TrafficOut != 0 {
+			t.Fatal("old totals leaked into new period")
+		}
+		if err := s.CorrectTraffic(id, rows[0].TrafficPeriod, day, uint64(day), 200); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.updateTraffic(id, protocol.Metrics{NetCounterID: "same", NetInTransfer: 99}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.updateTraffic(id, protocol.Metrics{NetCounterID: "same", NetInTransfer: 100}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := s.ListServers()
+	if err != nil || len(rows) != 1 || rows[0].TrafficIn != 28 || rows[0].TrafficOut != 200 {
+		t.Fatal(err, rows)
+	}
+	old := TrafficPeriodKey(time.Now(), 28)
+	if err := s.CorrectTraffic(id, old, 28, 0, 0); !errors.Is(err, ErrPeriodChanged) {
+		t.Fatal(err)
+	}
+	if in, out := s.TrafficMonth(id, old+"-28"); in != 29 || out != 200 {
+		t.Fatal(in, out)
+	}
+}
+
+func TestMigrateTrafficWithCustomResetDay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := s.CreateServer("server", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.UpdateServer(srv.ID, "server", "", 0, false, 0, nil, "", 7); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.db.Exec(`INSERT INTO traffic_monthly(server_id,year_month,in_bytes,out_bytes,last_in,last_out,counter_id)
+		VALUES (?, '2025-12', 300, 400, 100, 200, 'old')`, srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	when := time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local)
+	if err = s.updateTraffic(srv.ID, protocol.Metrics{NetCounterID: "old", NetInTransfer: 101, NetOutTransfer: 202}, when); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.UpdateServer(srv.ID, "server", "", 0, false, 0, nil, "", 15); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if in, out := s.TrafficMonth(srv.ID, "2025-12-07"); in != 301 || out != 402 {
+		t.Fatal(in, out)
+	}
+	if in, out := s.TrafficMonth(srv.ID, "2025-12-15"); in != 0 || out != 0 {
+		t.Fatal(in, out)
+	}
+}

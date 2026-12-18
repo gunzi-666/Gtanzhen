@@ -81,13 +81,10 @@ type TaskLog struct {
 
 // AddTaskLog 写入一条任务执行日志。
 func (s *Store) AddTaskLog(l TaskLog) error {
-	output := l.Output
-	if len(output) > 64*1024 {
-		output = output[:64*1024] + "\n...[truncated]"
-	}
+	// 旧输出保留在原库，不再写入或通过后台列表返回。
 	_, err := s.db.Exec(
 		`INSERT INTO task_logs(task_id,cron_id,server_id,success,output,created_at) VALUES(?,?,?,?,?,?)`,
-		l.TaskID, l.CronID, l.ServerID, boolInt(l.Success), output, time.Now().Unix(),
+		l.TaskID, l.CronID, l.ServerID, boolInt(l.Success), "", time.Now().Unix(),
 	)
 	return err
 }
@@ -97,7 +94,7 @@ func (s *Store) ListTaskLogs(limit int) ([]TaskLog, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT id,task_id,cron_id,server_id,success,output,created_at FROM task_logs ORDER BY id DESC LIMIT ?`, limit)
+	rows, err := s.db.Query(`SELECT id,task_id,cron_id,server_id,success,created_at FROM task_logs ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +103,7 @@ func (s *Store) ListTaskLogs(limit int) ([]TaskLog, error) {
 	for rows.Next() {
 		var l TaskLog
 		var success int
-		if err := rows.Scan(&l.ID, &l.TaskID, &l.CronID, &l.ServerID, &success, &l.Output, &l.CreatedAt); err != nil {
+		if err := rows.Scan(&l.ID, &l.TaskID, &l.CronID, &l.ServerID, &success, &l.CreatedAt); err != nil {
 			return nil, err
 		}
 		l.Success = success == 1

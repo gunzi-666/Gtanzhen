@@ -2,7 +2,6 @@
 package monitor
 
 import (
-	"fmt"
 	"log"
 	"time"
 
@@ -20,8 +19,9 @@ type Scheduler struct {
 }
 
 type probeRun struct {
-	start time.Time
-	done  chan struct{}
+	start    time.Time
+	done     chan struct{}
+	revision int64
 }
 
 // New 创建调度器。
@@ -47,7 +47,11 @@ func (sc *Scheduler) tick() {
 	now := time.Now()
 	runs := make(map[uint64]probeRun, len(monitors))
 	for _, mon := range monitors {
-		if last, ok := sc.runs[mon.ID]; ok {
+		if !mon.Enabled {
+			continue
+		}
+		// 新配置在下一轮首测，不等待旧配置的间隔或迟到的回报。
+		if last, ok := sc.runs[mon.ID]; ok && last.revision == mon.Revision {
 			runs[mon.ID] = last
 			if now.Sub(last.start) < time.Duration(mon.Interval)*time.Second {
 				continue
@@ -58,11 +62,8 @@ func (sc *Scheduler) tick() {
 				continue // 慢探测仍在等待回报，不重复下发。
 			}
 		}
-		if !mon.Enabled {
-			continue
-		}
 		done := make(chan struct{})
-		runs[mon.ID] = probeRun{start: now, done: done}
+		runs[mon.ID] = probeRun{start: now, done: done, revision: mon.Revision}
 		go func() {
 			defer close(done)
 			sc.probe(mon)
@@ -76,18 +77,13 @@ func (sc *Scheduler) probe(mon store.Monitor) {
 	typ := protocol.TaskType(mon.Type)
 	res, err := sc.tasks.Probe(mon.ServerID, typ, mon.Target, 10)
 
-	result := store.MonitorResult{MonitorID: mon.ID, Ts: time.Now().Unix()}
+	// 远端错误可能含完整 URL，不保留第三方响应内容。
+	result := store.MonitorResult{
+		MonitorID: mon.ID, Revision: mon.Revision, Ts: time.Now().Unix(),
+		Success: err == nil && res.Success, Delay: res.Delay,
+	}
 	if err != nil {
-		result.Success = false
 		result.Message = err.Error()
-	} else {
-		result.Success = res.Success
-		result.Delay = res.Delay
-		if res.Error != "" {
-			result.Message = res.Error
-		} else if res.HTTPCode > 0 {
-			result.Message = fmt.Sprintf("HTTP %d", res.HTTPCode)
-		}
 	}
 	if err := sc.store.AddMonitorResult(result); err != nil {
 		log.Printf("[monitor] save result: %v", err)

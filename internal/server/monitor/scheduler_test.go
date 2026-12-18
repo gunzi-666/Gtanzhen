@@ -77,3 +77,37 @@ func TestMonitorLifecycle(t *testing.T) {
 		t.Fatalf("late result persisted for deleted monitor: %+v, err=%v", results, err)
 	}
 }
+
+func TestConfigChangeStartsNextProbeWithoutWaiting(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := store.Monitor{Target: "A.invalid", Type: "tcping", Enabled: true, Interval: 3600}
+	m.ID, err = s.CreateMonitor(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := New(s, task.NewManager(offlineDispatcher{}, nil))
+	old := make(chan struct{})
+	sc.runs = map[uint64]probeRun{m.ID: {start: time.Now(), done: old}}
+	m.Target = "B.invalid"
+	if err := s.UpdateMonitor(m); err != nil {
+		t.Fatal(err)
+	}
+	sc.tick()
+	run := sc.runs[m.ID]
+	if run.done == nil || run.done == old {
+		t.Fatal("changed monitor is waiting on an old task")
+	}
+	select {
+	case <-run.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("new probe did not complete")
+	}
+	rows, err := s.PublicMonitors()
+	if err != nil || len(rows) != 1 || !rows[0].HasResult {
+		t.Fatalf("new revision did not receive results: %+v %v", rows, err)
+	}
+}

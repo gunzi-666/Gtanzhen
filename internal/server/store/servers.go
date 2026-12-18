@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -232,7 +233,7 @@ func (s *Store) UpdateServer(id uint64, name, note string, sortOrder int, hidden
 	return affected(res)
 }
 
-// DeleteServer 删除服务器及其历史数据。
+// DeleteServer 删除服务器及其历史数据，同一事务内停用关联监控并移除计划任务目标。
 func (s *Store) DeleteServer(id uint64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -240,6 +241,7 @@ func (s *Store) DeleteServer(id uint64) error {
 	}
 	defer tx.Rollback()
 	for _, q := range []string{
+		`UPDATE monitors SET enabled=0,revision=revision+1 WHERE server_id=? AND enabled=1`,
 		`DELETE FROM servers WHERE id=?`,
 		`DELETE FROM metrics_minute WHERE server_id=?`,
 		`DELETE FROM metrics_hour WHERE server_id=?`,
@@ -249,7 +251,50 @@ func (s *Store) DeleteServer(id uint64) error {
 			return err
 		}
 	}
+	if err := removeCronTarget(tx, id); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// 计划任务目标以逗号分隔。按 ID 逐个匹配，不能把 1 误删成 10 的一部分。
+func removeCronTarget(tx *sql.Tx, id uint64) error {
+	rows, err := tx.Query(`SELECT id,server_ids FROM cron_tasks WHERE server_ids<>''`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	changes := make(map[uint64]string)
+	for rows.Next() {
+		var taskID uint64
+		var ids string
+		if err := rows.Scan(&taskID, &ids); err != nil {
+			return err
+		}
+		var keep []string
+		removed := false
+		for part := range strings.SplitSeq(strings.ReplaceAll(ids, "，", ","), ",") {
+			part = strings.TrimSpace(part)
+			target, err := strconv.ParseUint(part, 10, 64)
+			if err == nil && target == id {
+				removed = true
+			} else if part != "" {
+				keep = append(keep, part)
+			}
+		}
+		if removed {
+			changes[taskID] = strings.Join(keep, ",")
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for taskID, ids := range changes {
+		if _, err := tx.Exec(`UPDATE cron_tasks SET server_ids=?1,enabled=CASE WHEN ?1='' THEN 0 ELSE enabled END WHERE id=?2`, ids, taskID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // AuthBySecret 通过 secret 查服务器 id 与名称，用于 Agent 认证。
