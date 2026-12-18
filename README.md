@@ -15,6 +15,8 @@
 - 公开状态页 + 管理后台（单管理员账号 + Session 鉴权）。
 - 单二进制部署：前端通过 `go:embed` 内嵌进面板二进制。
 
+Linux Agent 从 `/proc/net/sockstat` 和 `/proc/net/sockstat6` 读取连接数，避免逐进程扫描文件描述符。TCP 统计 IPv4、IPv6 的在用套接字和 TIME_WAIT，UDP 统计两个地址族的在用套接字。多个套接字复用同一端口时，数值可能高于旧版按端点去重的结果。
+
 ## 架构
 
 ```

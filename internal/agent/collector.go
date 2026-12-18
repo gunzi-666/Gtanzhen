@@ -108,12 +108,7 @@ func (c *Collector) Metrics(ctx context.Context) protocol.Metrics {
 
 	c.fillNetwork(&m)
 
-	if conns, err := net.Connections("tcp"); err == nil {
-		m.TCPConnCount = uint64(len(conns))
-	}
-	if conns, err := net.Connections("udp"); err == nil {
-		m.UDPConnCount = uint64(len(conns))
-	}
+	m.TCPConnCount, m.UDPConnCount = connectionCounts()
 	if pids, err := process.Pids(); err == nil {
 		m.ProcessCount = uint64(len(pids))
 	}
