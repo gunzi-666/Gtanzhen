@@ -84,9 +84,17 @@ func TestTaskIncludesAgentSession(t *testing.T) {
 	if _, err := m.RunCommand(1, "fixture", 1); err != nil {
 		t.Fatal(err)
 	}
+	// 旧连接没有标识，改用 v1 签名下发，存量节点仍可执行命令与升级。
 	d.session = ""
+	d.dispatchFunc = func(id uint64, task protocol.TaskDispatch) bool {
+		if task.TaskSession != "" || task.Sign != protocol.SignTaskLegacy("fixture", task) {
+			t.Fatal("expected legacy signature on legacy connection")
+		}
+		m.OnResult(id, protocol.TaskResult{TaskID: task.TaskID, Success: true})
+		return true
+	}
 	m = NewManager(d, secret)
-	if _, err := m.RunCommand(1, "fixture", 1); err == nil {
-		t.Fatal("expected manual upgrade request on legacy connection")
+	if _, err := m.RunCommand(1, "fixture", 1); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -41,8 +41,8 @@ func main() {
 	if err := agent.ValidateServerURL(cfg.Server, cfg.AllowInsecureWS); err != nil {
 		log.Fatal(err)
 	}
-	if cfg.AllowInsecureWS && strings.HasPrefix(strings.ToLower(cfg.Server), "ws://") {
-		log.Print("警告：使用明文 WebSocket，认证密钥和通信内容未加密")
+	if agent.InsecureServerURL(cfg.Server) {
+		log.Print("警告：使用明文 WebSocket，认证密钥和通信内容未加密，建议把面板地址换成 wss://")
 	}
 	if err := readCredentials(&cfg, *secretFile, *upgradeKey); err != nil {
 		log.Fatal(err)

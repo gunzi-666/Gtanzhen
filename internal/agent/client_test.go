@@ -65,13 +65,18 @@ func TestPanelURLTransport(t *testing.T) {
 			t.Error(v, err)
 		}
 	}
-	for _, v := range []string{"http://localhost", "ws://example.invalid", "ws://localhost.test", "wss://", "wss://example.invalid/#bad", "ws://user@127.0.0.1"} {
+	for _, v := range []string{"http://localhost", "wss://", "wss://example.invalid/#bad", "ws://user@127.0.0.1"} {
 		if ValidateServerURL(v, false) == nil {
 			t.Error("accepted", v)
 		}
 	}
-	if err := ValidateServerURL("ws://example.invalid/", true); err != nil {
+	// 跨机明文只提示不拦截，否则按 ws:// 装机的老节点升级后会起不来。
+	if err := ValidateServerURL("ws://example.invalid/", false); err != nil {
 		t.Error(err)
+	}
+	if !InsecureServerURL("ws://example.invalid/") || InsecureServerURL("ws://127.0.0.1:8008/api/agent") ||
+		InsecureServerURL("wss://example.invalid/") {
+		t.Error("insecure detection mismatch")
 	}
 }
 

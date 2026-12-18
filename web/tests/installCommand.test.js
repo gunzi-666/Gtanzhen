@@ -17,8 +17,10 @@ test('invalid installation fields are rejected before copying', () => {
   const ticket = '123.ABC456'
   assert.throws(() => installCommand({ agent_name: 'not a name' }, address, ticket))
   assert.throws(() => installCommand({ github_repo: 'a/b/c' }, address, ticket))
-  assert.throws(() => installCommand({}, 'ws://panel.invalid/api/agent', ticket))
+  assert.throws(() => installCommand({}, 'http://panel.invalid/api/agent', ticket))
   assert.throws(() => installCommand({}, address, ''))
   assert.throws(() => installCommand({}, address+'?x=1', ticket))
   assert.match(installCommand({}, 'ws://127.0.0.1:8008/api/agent', ticket), /http:\/\/127.0.0.1:8008\/api\/agent\/enroll/)
+  // 明文公网地址同样生成命令，安全提示由面板和 Agent 的日志负责。
+  assert.match(installCommand({}, 'ws://panel.invalid:8008/api/agent', ticket), /http:\/\/panel\.invalid:8008\/api\/agent\/enroll/)
 })

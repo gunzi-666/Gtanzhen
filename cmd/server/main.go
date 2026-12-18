@@ -32,7 +32,8 @@ func main() {
 	adminPass := flag.String("pass", os.Getenv("PROBE_PASS"), "初始管理员密码，推荐改用 -pass-file")
 	passFile := flag.String("pass-file", os.Getenv("PROBE_PASS_FILE"), "初始管理员密码文件")
 	proxyList := flag.String("trusted-proxies", os.Getenv("PROBE_TRUSTED_PROXIES"), "可信反向代理 IP 或 CIDR，以逗号分隔")
-	insecure := flag.Bool("allow-insecure-http", os.Getenv("PROBE_ALLOW_INSECURE_HTTP") == "1", "显式允许非本机明文 API，仅用于隔离的测试环境")
+	insecure := flag.Bool("allow-insecure-http", os.Getenv("PROBE_ALLOW_INSECURE_HTTP") == "1", "确认明文链路可信，关闭明文访问提示")
+	requireHTTPS := flag.Bool("require-https", os.Getenv("PROBE_REQUIRE_HTTPS") == "1", "强制拒绝非本机的明文 HTTP/WS 请求")
 	period := flag.Int("period", 2, "Agent 上报间隔（秒）")
 	showVersion := flag.Bool("version", false, "打印版本号并退出")
 	flag.Parse()
@@ -58,6 +59,9 @@ func main() {
 	}
 	if *insecure {
 		log.Print("警告：已显式允许非本机明文 HTTP/WS")
+	}
+	if *requireHTTPS {
+		log.Print("已开启 HTTPS 强制模式：非本机的明文请求将被拒绝")
 	}
 
 	agg := store.NewAggregator(st)
@@ -112,7 +116,7 @@ func main() {
 
 	deps := api.Deps{
 		Hub: h, Store: st, Dispatcher: tm, Cron: cronRunner,
-		TrustedProxies: proxies, AllowInsecureHTTP: *insecure,
+		TrustedProxies: proxies, AllowInsecureHTTP: *insecure, RequireHTTPS: *requireHTTPS,
 		OnServerDeleted: func(id uint64) {
 			agg.ForgetServer(id)
 			engine.ForgetServer(id)

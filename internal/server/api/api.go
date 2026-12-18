@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	"probe/internal/server/hub"
 	"probe/internal/server/store"
@@ -19,7 +20,8 @@ type Deps struct {
 	Cron              CronReloader
 	OnServerDeleted   func(id uint64)
 	TrustedProxies    []netip.Prefix
-	AllowInsecureHTTP bool
+	AllowInsecureHTTP bool // 明文链路已确认可信，不再重复提示
+	RequireHTTPS      bool // 强制拒绝非本机明文请求
 }
 
 // CommandDispatcher 抽象“向某台服务器下发一次性命令并等待结果”的能力。
@@ -35,6 +37,7 @@ type API struct {
 	codes                   codeStore
 	loginLimit, statusLimit loginLimiter
 	upgrades                sync.Map
+	insecureWarned          atomic.Value // time.Time，明文访问提示的上次时间
 	deps                    Deps
 	sessions                *sessionStore
 	statusSessions          *sessionStore // 状态页密码解锁会话

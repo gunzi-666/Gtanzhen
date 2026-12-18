@@ -5,9 +5,9 @@ export function installCommand(settings, address, ticket) {
   if (!/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_-][a-z0-9_.-]{0,99}$/i.test(repo) ||
       !/^[a-z0-9_][a-z0-9_-]{0,62}$/i.test(name || 'default')) throw new Error('请检查安装仓库或实例名')
   const url = new URL(address)
-  const local = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
-  if (url.protocol !== 'wss:' && !(local && url.protocol === 'ws:')) {
-    throw new Error('请在安装设置中填写 wss:// 面板地址')
+  // 明文面板同样要能生成命令，否则 http 部署的用户拿不到一键安装。
+  if (url.protocol !== 'wss:' && url.protocol !== 'ws:') {
+    throw new Error('请在安装设置中填写 wss:// 或 ws:// 面板地址')
   }
   if (url.username || url.password || url.search || url.hash || url.href.includes("'") ||
       !url.pathname.endsWith('/api/agent')) throw new Error('请检查面板地址，应以 /api/agent 结尾')

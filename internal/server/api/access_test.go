@@ -175,6 +175,26 @@ func TestRequestPolicy(t *testing.T) {
 	}
 }
 
+// 明文跨机访问默认放行（只记一次警告），开启强制 HTTPS 后才拒绝。
+func TestPlaintextPolicy(t *testing.T) {
+	a := testAccessAPI(t)
+	for _, c := range []struct {
+		require bool
+		code    int
+	}{{false, 204}, {true, 403}} {
+		a.deps.RequireHTTPS = c.require
+		r := httptest.NewRequest("GET", "http://panel.test/api/example", nil)
+		r.RemoteAddr = "192.0.2.5:1234"
+		w := httptest.NewRecorder()
+		a.protectHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(204)
+		})).ServeHTTP(w, r)
+		if w.Code != c.code {
+			t.Errorf("require_https=%v got %d", c.require, w.Code)
+		}
+	}
+}
+
 func TestAgentCredentialLifecycle(t *testing.T) {
 	a := testAccessAPI(t)
 	srv, err := a.deps.Store.CreateServer("fixture", "")

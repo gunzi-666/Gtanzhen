@@ -27,8 +27,10 @@ validate_ws() {
   local protocol=${BASH_REMATCH[1]} host=${BASH_REMATCH[2]} port=${BASH_REMATCH[4]:-}
   [[ -z $port ]] || valid_port "$port" || fail '面板地址端口无效'
   if [[ $protocol == ws && $host != localhost && $host != 127.0.0.1 && $host != '[::1]' ]]; then
-    [[ $ALLOW_WS == 1 ]] || fail '请改用 wss://，仅隔离网络可显式设置 PROBE_ALLOW_INSECURE_WS=1'
-    warn '已显式允许明文 WebSocket，通信内容未加密。'
+    # 升级沿用原有地址，不能因为老节点用明文就拒绝升级。
+    [[ $ALLOW_WS == 1 || $MODE == upgrade ]] || fail '请改用 wss://，仅隔离网络可显式设置 PROBE_ALLOW_INSECURE_WS=1'
+    warn '使用明文 WebSocket，通信内容未加密，建议改用 wss://。'
+    ALLOW_WS=1
   fi
 }
 
@@ -117,8 +119,13 @@ server_args() {
     else VALUE=$(od -An -N20 -tx1 /dev/urandom | tr -d '[:space:]')
     fi
   fi
-  [[ ${#VALUE} -ge 12 && ${#VALUE} -le 4095 && $VALUE != *[[:cntrl:]]* && $VALUE != [[:space:]]* && $VALUE != *[[:space:]] ]] ||
-    fail '初始密码需为 12–4095 字节的单行文本，不能以空白开头或结尾。旧版迁移可通过 PROBE_PASS_FILE 提供新初始密码。'
+  [[ ${#VALUE} -ge 1 && ${#VALUE} -le 4095 && $VALUE != *[[:cntrl:]]* && $VALUE != [[:space:]]* && $VALUE != *[[:space:]] ]] ||
+    fail '初始密码需为单行文本，不能以空白开头或结尾。旧版迁移可通过 PROBE_PASS_FILE 提供新初始密码。'
+  # 沿用旧配置的短口令只提醒，不阻断升级；新装仍要求足够长度。
+  if [[ ${#VALUE} -lt 12 ]]; then
+    [[ $MODE != install ]] || fail '初始密码至少 12 字节，可用 PROBE_PASS_FILE 提供。'
+    warn '沿用的管理员初始密码短于 12 字节，请尽快在后台修改。'
+  fi
 }
 
 write_unit() {
@@ -166,11 +173,8 @@ stage_release() {
     openssl pkey -pubin -in "$STAGE/upgrade.pub" -text_pub -noout | grep -qi '^ED25519 ' || fail '升级公钥必须为 Ed25519'
     download "$url.sig" "$STAGE/signature"
   else
-    if [[ -f $UNIT || -e $DIR/$BIN ]]; then
-      [[ ${PROBE_ALLOW_UNSIGNED_UPGRADE:-0} == 1 ]] ||
-        fail '旧版升级需用 PROBE_UPGRADE_KEY_FILE 指定可信公钥。没有签名的旧版迁移仅在核实来源后使用 PROBE_ALLOW_UNSIGNED_UPGRADE=1。'
-    fi
-    warn '本次手动安装未配置公钥，不验证发布签名。请仅使用可信来源。'
+    # 从未固定过公钥的实例按旧方式升级，否则存量机器连第一次迁移都做不了。
+    warn '未配置升级公钥，本次不验证发布签名。建议后续用 PROBE_UPGRADE_KEY_FILE 固定可信公钥。'
   fi
   printf '下载 %s ...\n' "$name"
   download "$url" "$STAGE/$BIN"

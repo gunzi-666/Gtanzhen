@@ -58,11 +58,17 @@ func ValidateServerURL(server string, allowInsecure bool) error {
 		(u.Scheme != "ws" && u.Scheme != "wss") {
 		return errors.New("invalid panel WebSocket URL")
 	}
-	if u.Scheme == "ws" && !allowInsecure && !strings.EqualFold(u.Hostname(), "localhost") &&
-		!net.ParseIP(u.Hostname()).IsLoopback() {
-		return errors.New("non-local panel requires wss:// (allow insecure ws:// only on a trusted network)")
-	}
 	return nil
+}
+
+// InsecureServerURL 判断是否为跨机明文连接。明文不阻止 Agent 启动，
+// 否则按 ws:// 装机的老节点升级后会直接掉线，只在日志中提示风险。
+func InsecureServerURL(server string) bool {
+	u, err := url.Parse(server)
+	if err != nil || u.Scheme != "ws" {
+		return false
+	}
+	return !strings.EqualFold(u.Hostname(), "localhost") && !net.ParseIP(u.Hostname()).IsLoopback()
 }
 
 // NewClient 创建 Agent 客户端。

@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 repo=${REPO:-gunzi-666/Gtanzhen}
 [[ $repo =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ ]] || { echo '仓库名不合法' >&2; exit 1; }
-expected='60fbcbcee3d3668ce968ad217b35046b09ad642981f89786edf53d9cda8b9d1f'
+expected='0644d5c374f5d50a0bd21755b78c2d32b1fbfc0e98250cfa6afea4452bd257bf'
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 installer="$tmp/installer-v2.sh"

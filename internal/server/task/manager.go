@@ -128,18 +128,22 @@ func (m *Manager) signedTask(serverID uint64, kind protocol.TaskType, target str
 		Nonce:   newTaskID(),
 		SignTs:  time.Now().Unix(),
 	}
-	// 旧版 Agent 可以继续上报指标，但不能接收新版签名任务。
+	// 旧版 Agent 只认 v1 签名。拒发会让存量节点连一键升级都用不了，
+	// 因此按连接标识选择签名版本：有标识用 v2，没有则沿用旧格式。
+	legacy := false
 	if live, ok := m.dispatcher.(interface{ TaskSession(uint64) (string, bool) }); ok {
 		session, online := live.TaskSession(serverID)
 		if !online {
 			return "", ErrOffline
 		}
-		if session == "" {
-			return "", errors.New("该 Agent 需先手动升级以支持新版任务签名")
-		}
 		task.TaskSession = session
+		legacy = session == ""
 	}
-	task.Sign = protocol.SignTask(secret, task)
+	if legacy {
+		task.Sign = protocol.SignTaskLegacy(secret, task)
+	} else {
+		task.Sign = protocol.SignTask(secret, task)
+	}
 	if task.Sign == "" {
 		return "", errors.New("cannot sign task")
 	}

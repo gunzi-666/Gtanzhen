@@ -82,8 +82,8 @@ grep -Fxq 'fixtureSecret-0' "$dir/agent.secret"
 printf 'ExecStart=/opt/probe-agent/probe-agent -server "%s" -secret "legacySecret" -disable-command\n' "$url" >"$FIXTURE/units/probe-agent.service"
 mkdir "$FIXTURE/opt/probe-agent"
 echo 'previous' >"$FIXTURE/opt/probe-agent/probe-agent"
-reject agent upgrade
-PROBE_ALLOW_UNSIGNED_UPGRADE=1 setup_mock agent upgrade
+# 未固定过公钥的旧实例按原方式升级，否则存量节点无法完成首次迁移。
+setup_mock agent upgrade
 private "$FIXTURE/opt/probe-agent/agent.secret"
 grep -Fxq legacySecret "$FIXTURE/opt/probe-agent/agent.secret"
 

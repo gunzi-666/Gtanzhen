@@ -2,12 +2,14 @@ package api
 
 import (
 	"fmt"
+	"log"
 	"mime"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
+	"time"
 )
 
 func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
@@ -84,6 +86,21 @@ func secureRequest(r *http.Request) bool {
 	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
+// 明文访问每小时最多提示一次，避免刷满日志。
+func (a *API) warnInsecure() {
+	if a.deps.AllowInsecureHTTP {
+		return
+	}
+	now := time.Now()
+	last, _ := a.insecureWarned.Load().(time.Time)
+	if now.Sub(last) < time.Hour && !last.IsZero() {
+		return
+	}
+	a.insecureWarned.Store(now)
+	log.Print("警告：检测到非本机明文 HTTP/WS 访问。公网部署请配置 HTTPS 反代并设置 -trusted-proxies；" +
+		"确认链路可信可设 -allow-insecure-http 关闭本提示，需强制拒绝明文请设 -require-https")
+}
+
 // 前端与面板同源，包括开发时的 Vite 代理。浏览器不能跨源携带会话调用 API。
 func (a *API) protectHTTP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,9 +115,14 @@ func (a *API) protectHTTP(next http.Handler) http.Handler {
 		scheme := "http"
 		if secureRequest(r) {
 			scheme = "https"
-		} else if !local && !a.deps.AllowInsecureHTTP {
-			writeError(w, http.StatusForbidden, "请使用 HTTPS 或 WSS 连接面板")
-			return
+		} else if !local {
+			// 默认只告警：老部署多为明文直连或未配置可信代理，
+			// 直接拒绝会连同 Agent 接入一起断掉。开启 RequireHTTPS 才强制。
+			if a.deps.RequireHTTPS {
+				writeError(w, http.StatusForbidden, "请使用 HTTPS 或 WSS 连接面板")
+				return
+			}
+			a.warnInsecure()
 		}
 		if origins := r.Header.Values("Origin"); len(origins) > 0 {
 			u, err := url.Parse(origins[0])

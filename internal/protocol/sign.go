@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 )
 
 // SignTask 签名覆盖除签名本身以外的完整任务，包含类型和超时。
@@ -21,8 +22,19 @@ func SignTask(secret string, task TaskDispatch) string {
 	return "v2:" + hex.EncodeToString(mac.Sum(nil))
 }
 
-// VerifyTask 不回退到未绑定任务类型、超时的旧版签名。
+// VerifyTask 只接受 v2 签名，新版 Agent 不回退到旧格式。
 func VerifyTask(secret string, task TaskDispatch) bool {
 	expected := SignTask(secret, task)
 	return expected != "" && hmac.Equal([]byte(expected), []byte(task.Sign))
+}
+
+// SignTaskLegacy 生成 v1 签名，仅用于面板向尚未升级的 Agent 下发任务。
+// 覆盖 task_id、target、nonce、时间戳，与旧版 Agent 的校验格式一致。
+func SignTaskLegacy(secret string, task TaskDispatch) string {
+	if secret == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	fmt.Fprintf(mac, "%s\n%s\n%s\n%d", task.TaskID, task.Target, task.Nonce, task.SignTs)
+	return hex.EncodeToString(mac.Sum(nil))
 }

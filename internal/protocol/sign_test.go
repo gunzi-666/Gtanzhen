@@ -26,3 +26,18 @@ func TestSignTaskCoversEntireOperation(t *testing.T) {
 		}
 	}
 }
+
+// 旧 Agent 按 task_id\n目标\nnonce\n时间戳 校验，期望值由独立实现算出。
+// 格式一旦漂移，存量节点会收到验签失败的任务。
+func TestLegacySignMatchesOldAgentFormat(t *testing.T) {
+	task := TaskDispatch{TaskID: "task1", Type: TaskExecCommand, Target: "cmd", Timeout: 60, Nonce: "nonce1", SignTs: 1700000000}
+	const want = "d8de27ab0e42b614e46cad8ac4ba546783956ef512627f2630741f4c937a7463"
+	if got := SignTaskLegacy("fixture", task); got != want {
+		t.Fatalf("legacy signature drifted: %s", got)
+	}
+	// 新版 Agent 不接受旧格式。
+	task.Sign = SignTaskLegacy("fixture", task)
+	if VerifyTask("fixture", task) || SignTaskLegacy("", task) != "" {
+		t.Fatal("legacy signature must not pass v2 verification")
+	}
+}

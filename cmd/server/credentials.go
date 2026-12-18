@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"io"
+	"log"
 	"os"
 	"runtime"
 	"strings"
@@ -39,7 +40,18 @@ func bootstrapPassword(st *store.Store, value, file string) (string, error) {
 		value = strings.TrimRight(string(data), "\r\n")
 	}
 	if len(strings.TrimSpace(value)) < 12 {
+		// 升级场景：库里已有节点却沿用短密码，拒绝启动等于让整个面板掉线。
+		if strings.TrimSpace(value) != "" && existingDeployment(st) {
+			log.Print("警告：初始管理员密码短于 12 字节，请尽快在后台修改")
+			return value, nil
+		}
 		return "", errors.New("请通过 -pass-file 或 PROBE_PASS_FILE 设置至少 12 字节的初始密码")
 	}
 	return value, nil
+}
+
+// 已登记过服务器即视为老部署，首次安装仍强制足够长度的初始密码。
+func existingDeployment(st *store.Store) bool {
+	servers, err := st.ListServers()
+	return err == nil && len(servers) > 0
 }
